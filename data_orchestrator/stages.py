@@ -136,12 +136,17 @@ def stage_settings(environ: Mapping[str, str] | None = None) -> StageSettings:
 
 #: The label of :func:`production_chunking`: the v2 profile and its one override. It is what
 #: the identity, the spools and ``rag_ingestions.embedding_version`` record as the chunking.
-PRODUCTION_CHUNKING = "v2+min_words=0"
+#: The label of the production cut, recorded by the identity, the spools and the ledger. It names
+#: every choice that changes the cut away from the engine's plain ``v2``: a new cut gets a new label,
+#: so spools or collections of two cuts never mix (rag-engine 0.3.1 added the years row repeated
+#: alone; tests/test_stages.py pins every field of the cut under this label).
+PRODUCTION_CHUNKING = "v2+min_words=0+year_row_alone"
 
 
 def production_chunking() -> ChunkingOptions:
-    """The chunking profile of the company filings: v2 with ``min_chunk_word_count=0``,
-    labelled :data:`PRODUCTION_CHUNKING` (the label changes nothing in the cut).
+    """The chunking profile of the company filings: v2 (rag-engine 0.3.1, years row repeated
+    alone when a table head does not fit) with ``min_chunk_word_count=0``, labelled
+    :data:`PRODUCTION_CHUNKING` (the label changes nothing in the cut).
 
     Plain v2 drops every chunk under 15 words, so a short Item ("Item 4. Mine Safety
     Disclosures — Not applicable.") gives no chunk and the coverage gate refuses the whole

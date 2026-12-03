@@ -549,7 +549,7 @@ rag-engine PR #16 (`7474243`), the 0.3.0 release. Four things change for an exis
    commands `data-orchestrator plan`, `embed` and `load`, or `vault --corpus
    company --pipeline` (the three on one host; README, "Company filings:
    plan, embed, load"). Their `rag_ingestions` rows carry the
-   `embedding_version` `e5-prefixes-v1+chunking-v2+min_words=0+Qdrant/bm25@<7 digits>`
+   `embedding_version` `e5-prefixes-v1+chunking-v2+min_words=0+year_row_alone+Qdrant/bm25@<7 digits>`
    (the central-bank rows keep `e5-prefixes-v1`).
    `vault --corpus company --collection company-e5b-v1` is refused too: the
    legacy v1 collection is frozen, no run extends it any more; so is a disk
@@ -592,3 +592,19 @@ must be set from the pilot's measured corpus mean before the big company run.
 A repeated exhibit section (`EX-10#2`, company-corpus's name for the second
 `EX-10` of a filing) is now skipped as its type is
 (`DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES`).
+
+## rag-engine 0.3.1: a new chunking label (2026-12)
+
+rag-engine 0.3.1 repeats a split table's years row alone when its whole head does not fit its token
+bound (Marc, 2026-12-03, option C). The company cut therefore changes, and its label with it:
+`PRODUCTION_CHUNKING` is now `v2+min_words=0+year_row_alone` (the ledger's `embedding_version`
+`e5-prefixes-v1+chunking-v2+min_words=0+year_row_alone+Qdrant/bm25@<7 digits>`). A spool or a
+collection made with the 0.3.0 cut (`v2+min_words=0`: a scratch pilot collection, say) is refused
+by the identity check, never mixed in; re-embed it, or drop that scratch collection and its
+`rag_ingestions` rows. `tests/test_stages.py` pins every field of the cut under the label, so the
+next engine default that changes the cut fails a test before it reaches a collection.
+Central-bank collections are unaffected (single-vector, v1).
+
+Install: `pip install --force-reinstall --no-deps "$(grep -o '"myopenfund-rag-engine[^"]*"' pyproject.toml | tr -d '"')"`
+(the engine version changed, so a plain `pip install -e .` would also do), then `python tools/check_engine_pin.py`.
+
