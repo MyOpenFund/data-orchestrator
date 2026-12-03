@@ -48,9 +48,11 @@ from .routing import (
 # ---------------------------------------------------------------------------
 # Engine settings and the defaults of a run
 # ---------------------------------------------------------------------------
-# The embedding backend of an ingestion run: the one pyproject.toml installs
-# (rag-engine's ``torch`` extra). The engine also knows ``onnx``, for search
-# services; its runtime is not a dependency of this package.
+# The embedding backend of an ingestion run: rag-engine's ``torch`` extra
+# (sentence-transformers), which every collection's passages are embedded
+# with. The engine's ``onnx`` extra is installed too, for fastembed's BM25
+# sparse encoder of the company stages (``stages.py``); its dense ``onnx``
+# backend embeds queries in search services, never passages here.
 ENGINE_BACKEND_ENV = "RAG_ENGINE_BACKEND"
 INGEST_BACKEND = "torch"
 
@@ -71,8 +73,8 @@ def engine_settings(environ: Mapping[str, str] | None = None) -> Settings:
       dimension: one of the two variables is then required.
 
     The backend must be ``torch`` (``RAG_ENGINE_BACKEND`` unset, or ``torch``):
-    it is the one this package installs. ``onnx``, the engine's other backend,
-    is refused here rather than by an ``ImportError`` once a run has started.
+    passages are embedded with it, as in every collection already written.
+    ``onnx``, the engine's backend for search queries, is refused here.
 
     Raises ``rag_engine.config.ConfigError`` (a ``ValueError``) naming the
     variable on an invalid value. A dimension that is not the loaded model's
