@@ -971,7 +971,7 @@ def test_cli_dry_run_on_a_single_vector_collection_reports_the_default_indexes(
     monkeypatch.setattr(sm, "ledger_rows", lambda *a, **k: [])  # the fake ledger is central-bank's
     assert cli.main(["sync-metadata", "--corpus", "company", "--collection", COLLECTION]) == 0
     out = capsys.readouterr().out
-    line = [ln for ln in out.splitlines() if "payload indexes missing" in ln][0]
+    line = next(ln for ln in out.splitlines() if "payload indexes missing" in ln)
     missing = line.split("missing: ")[1].split(" (")[0].split(", ")
     assert missing == [f for f, _kind in PAYLOAD_INDEXES]  # c-test has no index
 
