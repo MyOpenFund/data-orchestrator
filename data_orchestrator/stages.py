@@ -1,0 +1,836 @@
+"""The plan, embed and load stages of the company filings (Markdown cut by section).
+
+A company filing (doc type ``A1``, company-corpus 0.6.0) is a Markdown file and a sidecar
+listing its sections. It goes into the hybrid collection (``company-e5b-v2``: named dense and
+sparse BM25 vectors) in three resumable stages, so that the compute can run on a host that
+reaches neither the vault nor Qdrant:
+
+1. :func:`plan_work` selects from the vault what the collection has not ingested (the vault
+   source's anti-join, Markdown only, by doc type and year) and gives the work list
+   (:class:`WorkItem`, written as JSON Lines by :func:`write_work`). Paths are relative to the
+   corpus data root, so the list travels with the files.
+2. :func:`embed_work` chunks each filing section by section, runs the coverage gate, embeds it
+   (dense and sparse) and writes **one spool file per filing**
+   (``rag_engine.spool.write_spool``). It needs the Markdown, the sidecars and the work list
+   only: no vault, no Qdrant. A filing whose spool exists and reads cleanly, for the same model,
+   chunking and sparse parameters, is skipped; a spool that fails to read (a killed process) or
+   was made with other parameters is rewritten. A filing the coverage gate refuses
+   (``rag_engine.coverage.CoverageError``) gets no spool and is counted apart
+   (``docs_refused_coverage``), named.
+3. :func:`load_work` upserts each spool (``rag_engine.spool.load_spool``), then records the
+   filing in the ledger, then deletes the spool (unless ``keep_spool``). Any exception from the
+   load means **not loaded**: no ledger record, the spool is kept, the next run loads it again
+   (point ids are deterministic: idempotent). A filing already in the ledger is skipped.
+
+**One spool per doc_id** (``<spool_dir>/<doc_id>.npz``) is a hard contract of ``load_spool``: a
+second spool of a doc_id replaces the first, and a spool with no point deletes the filing's
+points from the collection.
+
+**The collection records what its vectors depend on** (:class:`CollectionIdentity`: the dense
+model and revision, the chunking profile, the BM25 parameters), in the Qdrant collection's own
+metadata under :data:`IDENTITY_METADATA_KEY`. The first load records it, from the load host's
+settings, once a spool matches it; every spool is then loaded only if its identity is the
+recorded one (``load_spool(expected=...)``): a spool encoded with other BM25 parameters
+(``RAG_ENGINE_SPARSE_AVG_LEN`` set differently on the embedding host, say) is refused, never
+mixed in. A collection that holds points but records no identity is refused whole.
+
+:func:`run_pipeline` chains the three on one host (``vault --corpus company --pipeline``).
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+
+from rag_engine.chunking import ChunkingOptions
+from rag_engine.config import Settings
+from rag_engine.coverage import CoverageError
+from rag_engine.sections import Section, section_points
+from rag_engine.spool import SpoolError, load_spool, read_spool, write_spool
+from rag_engine.store import CollectionLayout, QdrantAuthError
+
+from .core import FatalRunError, prepare_collection, source_label
+from .payload import row_to_payload
+from .routing import (
+    EMBEDDING_VERSION, BadLocalPath, check_local_path, is_skipped_section, join_local_path,
+    skipped_exhibit_types,
+)
+
+# ---------------------------------------------------------------------------
+# Settings (each a documented parameter: README, .env.example)
+# ---------------------------------------------------------------------------
+#: Lines of a section the chunks may lose before the coverage gate refuses the filing.
+MAX_MISSING_LINES_ENV = "DATA_ORCHESTRATOR_COVERAGE_MAX_MISSING_LINES"
+DEFAULT_MAX_MISSING_LINES = 0
+#: Whether lines of digits only (numeric table rows, page numbers) are checked too.
+CHECK_DIGIT_LINES_ENV = "DATA_ORCHESTRATOR_COVERAGE_CHECK_DIGIT_LINES"
+DEFAULT_CHECK_DIGIT_LINES = True
+#: Whether load keeps a spool once it is loaded and recorded (``--keep-spool`` too).
+KEEP_SPOOL_ENV = "DATA_ORCHESTRATOR_KEEP_SPOOL"
+DEFAULT_KEEP_SPOOL = False
+
+_TRUE = ("1", "true", "yes", "on")
+_FALSE = ("0", "false", "no", "off")
+
+
+@dataclass(frozen=True)
+class StageSettings:
+    """The settings of the company stages (:func:`stage_settings`)."""
+
+    max_missing_lines: int = DEFAULT_MAX_MISSING_LINES
+    check_digit_lines: bool = DEFAULT_CHECK_DIGIT_LINES
+    keep_spool: bool = DEFAULT_KEEP_SPOOL
+    skipped_exhibit_types: tuple[str, ...] = ()
+
+
+def _flag(environ: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    text = raw.strip().lower()
+    if text in _TRUE:
+        return True
+    if text in _FALSE:
+        return False
+    raise ValueError(f"{name}={raw!r} is not true or false (1/0, true/false, yes/no, on/off)")
+
+
+def stage_settings(environ: Mapping[str, str] | None = None) -> StageSettings:
+    """The settings of the stages, read from ``environ`` (default: the process environment).
+
+    - ``DATA_ORCHESTRATOR_COVERAGE_MAX_MISSING_LINES``: a whole number >= 0, default 0 (the
+      ``coverage_max_missing_lines`` of the spec: any missing line refuses the filing);
+    - ``DATA_ORCHESTRATOR_COVERAGE_CHECK_DIGIT_LINES``: true/false, default true (lines of
+      digits without a letter are checked too);
+    - ``DATA_ORCHESTRATOR_KEEP_SPOOL``: true/false, default false;
+    - ``DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES`` (``routing.skipped_exhibit_types``).
+
+    Unset or blank is the default. Raises ``ValueError`` naming the variable on a bad value
+    (the CLI: exit 2, before any work).
+    """
+    environ = os.environ if environ is None else environ
+    raw = environ.get(MAX_MISSING_LINES_ENV)
+    if raw is None or not raw.strip():
+        max_missing = DEFAULT_MAX_MISSING_LINES
+    else:
+        text = raw.strip()
+        if not (text.isascii() and text.isdigit()):
+            raise ValueError(f"{MAX_MISSING_LINES_ENV}={raw!r} is not a whole number >= 0")
+        max_missing = int(text)
+    return StageSettings(
+        max_missing_lines=max_missing,
+        check_digit_lines=_flag(environ, CHECK_DIGIT_LINES_ENV, DEFAULT_CHECK_DIGIT_LINES),
+        keep_spool=_flag(environ, KEEP_SPOOL_ENV, DEFAULT_KEEP_SPOOL),
+        skipped_exhibit_types=skipped_exhibit_types(environ),
+    )
+
+
+def production_chunking() -> ChunkingOptions:
+    """The chunking profile of the company filings: v2 with ``min_chunk_word_count=0``.
+
+    Plain v2 drops every chunk under 15 words, so a short Item ("Item 4. Mine Safety
+    Disclosures — Not applicable.") gives no chunk and the coverage gate refuses the whole
+    10-K: every real filing would be refused (ruling, Task 19).
+    """
+    return dataclasses.replace(ChunkingOptions.v2(), min_chunk_word_count=0)
+
+
+# ---------------------------------------------------------------------------
+# Identity of a collection
+# ---------------------------------------------------------------------------
+#: The key of the Qdrant collection metadata holding its :class:`CollectionIdentity`.
+IDENTITY_METADATA_KEY = "data_orchestrator_identity"
+#: What a dense model without a pinned revision is recorded with.
+UNPINNED = "unpinned"
+
+
+class CollectionIdentityError(FatalRunError):
+    """The collection does not record, or does not record the same, model, chunking and
+    sparse parameters as this run: nothing is written."""
+
+
+@dataclass(frozen=True)
+class CollectionIdentity:
+    """What the vectors of a collection depend on; the ``expected`` of ``load_spool``."""
+
+    model: str
+    model_revision: str
+    chunking: str
+    sparse_parameters: Optional[dict]
+
+    def as_dict(self) -> dict:
+        return {"model": self.model, "model_revision": self.model_revision,
+                "chunking": self.chunking, "sparse_parameters": self.sparse_parameters}
+
+    @classmethod
+    def from_dict(cls, data: Mapping) -> "CollectionIdentity":
+        return cls(model=data["model"], model_revision=data["model_revision"],
+                   chunking=data["chunking"], sparse_parameters=data.get("sparse_parameters"))
+
+    def differences(self, other: "CollectionIdentity") -> list[str]:
+        """``key: mine != other`` for each key that differs (a sparse parameter by name)."""
+        out = []
+        for key in ("model", "model_revision", "chunking"):
+            if getattr(self, key) != getattr(other, key):
+                out.append(f"{key}: {getattr(self, key)!r} != {getattr(other, key)!r}")
+        mine, theirs = self.sparse_parameters or {}, other.sparse_parameters or {}
+        if (self.sparse_parameters is None) != (other.sparse_parameters is None):
+            out.append(f"sparse_parameters: {self.sparse_parameters!r} != {other.sparse_parameters!r}")
+        else:
+            for key in sorted(set(mine) | set(theirs)):
+                if mine.get(key) != theirs.get(key):
+                    out.append(f"sparse_parameters.{key}: {mine.get(key)!r} != {theirs.get(key)!r}")
+        return out
+
+
+def dense_model_revision(model_name: str) -> str:
+    """The revision recorded for the dense model: the commit the engine pins for it
+    (``rag_engine.embedding.ONNX_MODELS``, the files its search side loads), else
+    :data:`UNPINNED`."""
+    from rag_engine.embedding import ONNX_MODELS
+
+    for name, known in ONNX_MODELS.items():
+        if name.lower() == model_name.lower():
+            return known.revision
+    return UNPINNED
+
+
+def sparse_parameters(settings: Settings) -> dict:
+    """The parameters ``FastembedBm25.from_settings(settings).parameters`` reports, read from
+    the settings without loading fastembed (the load host needs no encoder)."""
+    return {
+        "model": settings.sparse_model,
+        "revision": settings.sparse_model_revision,
+        "language": settings.sparse_language,
+        "k": float(settings.sparse_k),
+        "b": float(settings.sparse_b),
+        "avg_len": float(settings.sparse_avg_len),
+        "token_max_length": int(settings.sparse_token_max_length),
+    }
+
+
+def settings_identity(settings: Settings, options: ChunkingOptions | None = None) -> CollectionIdentity:
+    """The identity a run with ``settings`` (and the production chunking) writes."""
+    options = options or production_chunking()
+    return CollectionIdentity(model=settings.model_name,
+                              model_revision=dense_model_revision(settings.model_name),
+                              chunking=options.version,
+                              sparse_parameters=sparse_parameters(settings))
+
+
+def sparse_label(parameters: Mapping | None) -> str | None:
+    """``<model>@<revision>`` of the sparse encoder (the ledger's ``sparse``)."""
+    if not parameters:
+        return None
+    return f"{parameters['model']}@{parameters['revision']}"
+
+
+def embedding_version(identity: CollectionIdentity) -> str:
+    """The ``rag_ingestions.embedding_version`` of a filing loaded with ``identity``:
+    ``e5-prefixes-v1+chunking-<version>+<sparse model>@<revision, 7 digits>``."""
+    version = f"{EMBEDDING_VERSION}+chunking-{identity.chunking}"
+    if identity.sparse_parameters:
+        params = identity.sparse_parameters
+        version += f"+{params['model']}@{str(params['revision'])[:7]}"
+    return version
+
+
+def recorded_identity(store, collection: str) -> CollectionIdentity | None:
+    """The identity ``collection`` records, ``None`` when it records none (or does not exist)."""
+    client = store.client
+    if not client.collection_exists(collection):
+        return None
+    metadata = client.get_collection(collection).config.metadata or {}
+    data = metadata.get(IDENTITY_METADATA_KEY)
+    if not data:
+        return None
+    return CollectionIdentity.from_dict(data)
+
+
+def record_identity(store, collection: str, identity: CollectionIdentity) -> None:
+    """Record ``identity`` in the metadata of ``collection`` (other keys are kept)."""
+    store.client.update_collection(collection, metadata={IDENTITY_METADATA_KEY: identity.as_dict()})
+
+
+def check_identity(store, collection: str, identity: CollectionIdentity) -> None:
+    """Raise :class:`CollectionIdentityError` when ``collection`` records another identity
+    than ``identity``. Nothing recorded (or no collection) passes."""
+    recorded = recorded_identity(store, collection)
+    if recorded is None or recorded == identity:
+        return
+    raise CollectionIdentityError(
+        f"collection {collection!r} records other vector parameters than this run's settings "
+        f"({'; '.join(recorded.differences(identity))}, recorded != this run): set the same "
+        "settings (RAG_ENGINE_MODEL, RAG_ENGINE_SPARSE_*) or use another --collection")
+
+
+# ---------------------------------------------------------------------------
+# Work list
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class WorkItem:
+    """One filing to embed and load.
+
+    ``local_path`` (the ``.md``) and ``sections_path`` (its sidecar) are relative to the corpus
+    data root; ``payload`` is the metadata every point carries (the vault row's, as the vault
+    source builds it); ``title`` is the chunks' title (:func:`filing_title`).
+    """
+
+    doc_id: str
+    local_path: str
+    sections_path: str
+    payload: dict
+    title: str
+
+    def to_json(self) -> str:
+        return json.dumps(dataclasses.asdict(self), ensure_ascii=False, sort_keys=True)
+
+    @classmethod
+    def from_dict(cls, data: Mapping) -> "WorkItem":
+        missing = [f.name for f in dataclasses.fields(cls) if f.name not in data]
+        if missing:
+            raise ValueError(f"missing {', '.join(missing)}")
+        item = cls(**{f.name: data[f.name] for f in dataclasses.fields(cls)})
+        for name in ("doc_id", "local_path", "sections_path", "title"):
+            if not isinstance(getattr(item, name), str) or not getattr(item, name).strip():
+                raise ValueError(f"{name} must be a non-blank string")
+        if not isinstance(item.payload, dict):
+            raise ValueError("payload must be an object")
+        return item
+
+
+def filing_title(company: str, form: str, period_of_report: str | None,
+                 filed: str | None) -> str:
+    """The title of a filing's chunks, the MCP format (ruling R40), ISO dates:
+    ``<company> <form> for the period ended <period>, filed <filed>``; a missing date leaves its
+    clause out (``<company> <form>, filed <filed>`` without a period)."""
+    title = f"{company} {form}"
+    if period_of_report:
+        title += f" for the period ended {period_of_report}"
+    if filed:
+        title += f", filed {filed}"
+    return title
+
+
+def filing_title_of(payload: Mapping) -> str:
+    """:func:`filing_title` from the payload fields of a company filing: ``company``,
+    ``sec_form``, ``period_of_report`` and ``date`` (the filing date). ``ValueError`` naming the
+    field when ``company`` or ``sec_form`` is missing or blank."""
+    values = {}
+    for key in ("company", "sec_form"):
+        value = payload.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"no {key} in the payload: the filing has no title")
+        values[key] = value.strip()
+    period = payload.get("period_of_report") or None
+    filed = payload.get("date") or None
+    return filing_title(values["company"], values["sec_form"], period, filed)
+
+
+def row_to_work_item(row: Mapping, corpus: str) -> WorkItem:
+    """The work item of one vault selection row; ``ValueError`` (``BadLocalPath`` included)
+    saying why when it cannot be planned."""
+    local_path = (row.get("local_path") or "").rstrip(" \t\r\n")
+    check_local_path(corpus, local_path)
+    extra = row.get("extra") or {}
+    sections_path = extra.get("sections_path")
+    if not isinstance(sections_path, str) or not sections_path.strip():
+        raise ValueError("no sections_path (the sidecar) in the row's extra")
+    check_local_path(corpus, sections_path, field="sections_path")
+    payload, _dropped = row_to_payload(row)
+    return WorkItem(doc_id=row["doc_id"], local_path=local_path, sections_path=sections_path,
+                    payload=payload, title=filing_title_of(payload))
+
+
+#: The vault selection of the stages: the Markdown filings only.
+MARKDOWN_MIMES: tuple[str, ...] = ("text/markdown",)
+
+
+def plan_work(conn, *, corpus: str, collection: str, doc_types: Sequence[str],
+              year_min: int | None, year_max: int | None, limit: int | None,
+              refused: list | None = None) -> list[WorkItem]:
+    """The filings of ``corpus`` that ``collection`` has not ingested, as work items.
+
+    The vault source's selection (``sources.vault.build_selection_sql``: the anti-join against
+    ``rag_ingestions`` for ``collection``), restricted to ``doc_types``, the year window and the
+    Markdown rows (``text/markdown``), in ``doc_id`` order; at most ``limit`` items. A row that
+    cannot be planned (a ``local_path`` or ``sections_path`` the documents contract refuses, no
+    ``sections_path``, no ``company`` or ``sec_form``) is left out and appended to ``refused``
+    as ``(doc_id, reason)``.
+    """
+    from .sources.vault import build_selection_sql
+
+    sql, params = build_selection_sql(corpus, collection, supported_mimes=MARKDOWN_MIMES,
+                                      doctypes=list(doc_types), year_min=year_min,
+                                      year_max=year_max)
+    refused = [] if refused is None else refused
+    work: list[WorkItem] = []
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        columns = [d[0] for d in cur.description]
+        for raw in cur:
+            row = dict(zip(columns, raw))
+            try:
+                work.append(row_to_work_item(row, corpus))
+            except (ValueError, BadLocalPath) as exc:
+                refused.append((row["doc_id"], str(exc)))
+                continue
+            if limit is not None and len(work) >= limit:
+                break
+    return work
+
+
+def write_work(path: str | os.PathLike, items: Iterable[WorkItem]) -> int:
+    """Write the work list as JSON Lines (one item a line), atomically; returns the count."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    n = 0
+    with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+        for item in items:
+            handle.write(item.to_json() + "\n")
+            n += 1
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+    return n
+
+
+def read_work(path: str | os.PathLike) -> list[WorkItem]:
+    """The work list of ``path``; ``ValueError`` naming the line of a bad entry."""
+    items = []
+    with open(path, encoding="utf-8") as handle:
+        for number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                items.append(WorkItem.from_dict(json.loads(line)))
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"work list {path}, line {number}: {exc}") from exc
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Statistics
+# ---------------------------------------------------------------------------
+@dataclass
+class StageStats:
+    """What a stage did, filing by filing.
+
+    ``docs_done``: spooled (embed) or loaded and recorded (load), with at least one chunk;
+    ``docs_empty``: the same with no chunk (every section skipped or empty); ``docs_skipped``:
+    already spooled (embed) or already in the ledger (load); ``docs_failed``: an error, named
+    in ``errors``; ``docs_refused_coverage``: refused by the coverage gate (embed), named in
+    ``refused_coverage``, never a failure of the stage; ``docs_no_spool`` (load): no spool to
+    load (not embedded, or refused by the gate); ``spools_rewritten`` (embed): an unreadable
+    or stale spool written again. ``coverage_lines`` / ``coverage_missing``: the coverage
+    result summed over the filings spooled or loaded.
+    """
+
+    docs_seen: int = 0
+    docs_done: int = 0
+    docs_empty: int = 0
+    docs_skipped: int = 0
+    docs_failed: int = 0
+    docs_refused_coverage: int = 0
+    docs_no_spool: int = 0
+    spools_rewritten: int = 0
+    chunks: int = 0
+    coverage_lines: int = 0
+    coverage_missing: int = 0
+    errors: list = field(default_factory=list)
+    refused_coverage: list = field(default_factory=list)
+    by_source: dict = field(default_factory=dict)
+
+    def bump(self, payload: Mapping, *, new: int = 0, failed: int = 0) -> None:
+        """Per-source counters, the shape of the run report's ``sources[]``."""
+        entry = self.by_source.setdefault(source_label(dict(payload)),
+                                          {"docs_seen": 0, "docs_new": 0, "docs_failed": 0})
+        entry["docs_seen"] += 1
+        entry["docs_new"] += new
+        entry["docs_failed"] += failed
+
+
+def _attach(exc: BaseException, stats: StageStats) -> None:
+    try:
+        exc.stage_stats = stats
+    except Exception:  # noqa: BLE001 — never mask the failure itself
+        pass
+
+
+def interrupted_stage_stats(exc: BaseException) -> StageStats | None:
+    """The statistics a stage accumulated before ``exc`` ended it, or ``None``."""
+    stats = getattr(exc, "stage_stats", None)
+    return stats if isinstance(stats, StageStats) else None
+
+
+# ---------------------------------------------------------------------------
+# embed
+# ---------------------------------------------------------------------------
+_SAFE_DOC_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def spool_path(spool_dir: str | os.PathLike, doc_id: str) -> Path:
+    """``<spool_dir>/<doc_id>.npz``: one spool per doc_id. ``ValueError`` for a doc_id that is
+    not a plain file name (letters, digits, ``.``, ``_``, ``-``; not starting with a dot)."""
+    if not isinstance(doc_id, str) or not _SAFE_DOC_ID.fullmatch(doc_id):
+        raise ValueError(f"doc_id {doc_id!r} is not a plain file name: no spool can be named after it")
+    return Path(spool_dir) / f"{doc_id}.npz"
+
+
+#: The sidecar schema this module reads (company-corpus docs/FILINGS_MARKDOWN.md).
+SIDECAR_SCHEMA = 1
+
+
+def read_sections(path: Path) -> list[Section]:
+    """The sections of a sidecar (``<doc_id>.sections.json``, schema 1); ``ValueError`` naming
+    the file when it is not one."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"sidecar {path} is not JSON: {exc}") from exc
+    if not isinstance(data, dict) or data.get("schema") != SIDECAR_SCHEMA:
+        schema = data.get("schema") if isinstance(data, dict) else None
+        raise ValueError(f"sidecar {path} has schema {schema!r}, expected {SIDECAR_SCHEMA}")
+    raw = data.get("sections")
+    if not isinstance(raw, list):
+        raise ValueError(f"sidecar {path} has no list of sections")
+    try:
+        return [Section(name=s["name"], kind=s["kind"], start=s["start"], end=s["end"]) for s in raw]
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"sidecar {path}: a section lacks name, kind, start or end ({exc})") from exc
+
+
+def _read_markdown(path: Path) -> str:
+    # newline="": the offsets of the sidecar count the file's own newlines.
+    with open(path, encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
+def _skip_predicate(skip: Sequence[str]) -> Callable[[Section], bool]:
+    skip = tuple(skip)
+    return lambda section: section.kind == "exhibit" and is_skipped_section(section.name, skip)
+
+
+def _spool_matches(path: Path, expected: Mapping) -> bool:
+    try:
+        _, meta = read_spool(path)
+    except SpoolError:
+        return False
+    return all(meta.get(key) == value for key, value in expected.items())
+
+
+def embed_work(
+    items: Iterable[WorkItem],
+    *,
+    corpus_root: str | os.PathLike,
+    spool_dir: str | os.PathLike,
+    embedder,
+    sparse,
+    options: ChunkingOptions,
+    tokenizer,
+    skip: Sequence[str],
+    max_missing_lines: int = DEFAULT_MAX_MISSING_LINES,
+    check_digit_lines: bool = DEFAULT_CHECK_DIGIT_LINES,
+    layout: CollectionLayout | None = None,
+    ingestion_date: str | None = None,
+    on_progress: Optional[Callable[[StageStats, WorkItem, str], None]] = None,
+) -> StageStats:
+    """Chunk, check and embed each filing of ``items`` into its spool; no vault, no Qdrant.
+
+    ``rag_engine.sections.section_points`` with the filing's Markdown and sidecar (under
+    ``corpus_root``), ``title=item.title``, the item's payload, ``options`` (the production
+    profile: :func:`production_chunking`), the coverage settings, and the exhibit types
+    ``skip`` left out (``routing.is_skipped_section``, exhibit sections only); then
+    ``write_spool`` to :func:`spool_path` with the model, its revision, ``options.version`` and
+    ``sparse.parameters``. ``layout`` is the spool's target layout (default the hybrid
+    ``CollectionLayout()``). Per filing:
+
+    - a spool that reads cleanly with the same identity (doc_id, model, revision, chunking,
+      sparse parameters) is kept (``docs_skipped``), with no encoder call;
+    - an unreadable or stale spool is written again (``spools_rewritten``);
+    - a ``CoverageError`` counts in ``docs_refused_coverage`` (named in ``refused_coverage``),
+      writes no spool and removes a stale one;
+    - any other error (a missing file, a sidecar that does not tile the Markdown, a path the
+      contract refuses) counts in ``docs_failed``, named in ``errors``; the run goes on.
+    """
+    layout = layout or CollectionLayout()
+    corpus_root = Path(corpus_root)
+    spool_dir = Path(spool_dir)
+    spool_dir.mkdir(parents=True, exist_ok=True)
+    stats = StageStats()
+    identity = {
+        "model": embedder.model_name,
+        "model_revision": dense_model_revision(embedder.model_name),
+        "chunking": options.version,
+        "sparse_parameters": None if sparse is None else sparse.parameters,
+    }
+    skip_section = _skip_predicate(skip)
+
+    def progress(item, status):
+        if on_progress:
+            on_progress(stats, item, status)
+
+    for item in items:
+        stats.docs_seen += 1
+        corpus = item.payload.get("corpus") or "?"
+        try:
+            path = spool_path(spool_dir, item.doc_id)
+        except ValueError as exc:
+            stats.docs_failed += 1
+            stats.errors.append((item.doc_id, f"ValueError: {exc}"))
+            stats.bump(item.payload, failed=1)
+            progress(item, "error")
+            continue
+        existed = path.exists()
+        if existed and _spool_matches(path, {**identity, "doc_id": item.doc_id}):
+            stats.docs_skipped += 1
+            stats.bump(item.payload)
+            progress(item, "skip")
+            continue
+        try:
+            markdown_path = join_local_path(corpus_root, item.local_path, corpus)
+            sidecar_path = join_local_path(corpus_root, item.sections_path, corpus,
+                                           field="sections_path")
+            sections = read_sections(sidecar_path)
+            markdown = _read_markdown(markdown_path)
+            points = section_points(
+                markdown, sections, item.doc_id, item.payload, title=item.title,
+                filename=markdown_path.name, embedder=embedder, sparse=sparse,
+                options=options, tokenizer=tokenizer, skip_section=skip_section,
+                max_missing_lines=max_missing_lines, check_digit_lines=check_digit_lines,
+                ingestion_date=ingestion_date)
+            write_spool(path, points, doc_id=item.doc_id, model=identity["model"],
+                        model_revision=identity["model_revision"], chunking=identity["chunking"],
+                        sparse_parameters=identity["sparse_parameters"], layout=layout,
+                        dim=embedder.dim)
+        except CoverageError as exc:
+            stats.docs_refused_coverage += 1
+            stats.refused_coverage.append((item.doc_id, str(exc)))
+            path.unlink(missing_ok=True)  # a stale spool must not be loaded instead
+            stats.bump(item.payload)
+            progress(item, "refused-coverage")
+            continue
+        except Exception as exc:  # noqa: BLE001 — isolate one bad filing
+            stats.docs_failed += 1
+            stats.errors.append((item.doc_id, f"{type(exc).__name__}: {exc}"))
+            stats.bump(item.payload, failed=1)
+            progress(item, "error")
+            continue
+        if existed:
+            stats.spools_rewritten += 1
+        n = len(points.ids)
+        stats.chunks += n
+        stats.coverage_lines += int(points.coverage.get("lines", 0))
+        stats.coverage_missing += int(points.coverage.get("missing", 0))
+        if n == 0:
+            stats.docs_empty += 1
+            stats.bump(item.payload)
+            progress(item, "empty")
+        else:
+            stats.docs_done += 1
+            stats.bump(item.payload, new=1)
+            progress(item, "spooled")
+    return stats
+
+
+# ---------------------------------------------------------------------------
+# load
+# ---------------------------------------------------------------------------
+def _coverage_record(coverage: Mapping) -> dict:
+    return {key: coverage[key] for key in ("lines", "missing", "chunks", "skipped_sections",
+                                           "empty_sections") if key in coverage}
+
+
+def load_work(
+    items: Iterable[WorkItem],
+    *,
+    spool_dir: str | os.PathLike,
+    store,
+    collection: str,
+    layout: CollectionLayout,
+    ledger,
+    identity: CollectionIdentity,
+    dim: int,
+    keep_spool: bool = DEFAULT_KEEP_SPOOL,
+    batch_size: int | None = None,
+    guard: Optional[Callable[[], None]] = None,
+    on_progress: Optional[Callable[[StageStats, WorkItem, str], None]] = None,
+) -> StageStats:
+    """Upsert the spool of each filing of ``items`` into ``collection``, then record it.
+
+    First ``core.prepare_collection(store, collection, dim, layout=layout)`` (the hybrid
+    collection and the company payload indexes, created or checked). The collection's recorded
+    identity (:func:`recorded_identity`) is what every spool must match; a collection with none
+    is given ``identity`` (this host's settings) right before its first spool that matches it
+    is loaded; a collection that holds points but records no identity raises
+    :class:`CollectionIdentityError` before anything is written.
+
+    Per filing: already in ``ledger`` -> ``docs_skipped`` (its leftover spool removed unless
+    ``keep_spool``); no spool -> ``docs_no_spool``; else ``guard()`` (the vault lock), then
+    ``load_spool(expected={doc_id, model, model_revision, chunking, sparse_parameters})``, then
+    ``ledger.mark(doc_id, chunks, payload={"source_code", "coverage", "chunking", "sparse"})``,
+    then the spool is deleted unless ``keep_spool``. **Any exception before the mark means not
+    loaded**: no record, the spool kept, counted in ``docs_failed`` and named. A
+    :class:`~data_orchestrator.core.FatalRunError` (the vault session lost) or a refused Qdrant
+    key ends the run instead, with the statistics so far on the exception
+    (:func:`interrupted_stage_stats`).
+    """
+    spool_dir = Path(spool_dir)
+    stats = StageStats()
+    try:
+        prepare_collection(store, collection, dim, layout=layout)
+        recorded = recorded_identity(store, collection)
+        if recorded is None:
+            count = store.count(collection)
+            if count:
+                raise CollectionIdentityError(
+                    f"collection {collection!r} holds {count} point(s) but no recorded identity "
+                    f"(model, chunking, sparse parameters; metadata key {IDENTITY_METADATA_KEY!r}): "
+                    "its vectors cannot be checked against the spools; use another --collection")
+        target = recorded or identity
+        for item in items:
+            stats.docs_seen += 1
+            if item.doc_id in ledger:
+                stats.docs_skipped += 1
+                stats.bump(item.payload)
+                if not keep_spool:
+                    _remove_spool(spool_dir, item.doc_id)
+                if on_progress:
+                    on_progress(stats, item, "skip-resume")
+                continue
+            try:
+                path = spool_path(spool_dir, item.doc_id)
+            except ValueError as exc:
+                stats.docs_failed += 1
+                stats.errors.append((item.doc_id, f"ValueError: {exc}"))
+                stats.bump(item.payload, failed=1)
+                continue
+            if not path.exists():
+                stats.docs_no_spool += 1
+                stats.bump(item.payload)
+                if on_progress:
+                    on_progress(stats, item, "no-spool")
+                continue
+            if guard is not None:
+                guard()
+            expected = {**target.as_dict(), "doc_id": item.doc_id}
+            try:
+                points, meta = read_spool(path)
+                wrong = [key for key, value in expected.items() if meta.get(key) != value]
+                if wrong:
+                    raise SpoolError(path, "identity", "; ".join(
+                        f"{key} is {meta.get(key)!r} in the spool, the collection records "
+                        f"{expected[key]!r}" for key in wrong))
+                if recorded is None:
+                    record_identity(store, collection, target)
+                    recorded = target
+                n = load_spool(path, store=store, collection=collection, layout=layout,
+                               batch_size=batch_size, expected=expected)
+                ledger.mark(item.doc_id, n, payload={
+                    "source_code": item.payload.get("source_code"),
+                    "coverage": _coverage_record(points.coverage),
+                    "chunking": meta.get("chunking"),
+                    "sparse": sparse_label(meta.get("sparse_parameters")),
+                })
+            except FatalRunError:
+                stats.bump(item.payload)  # seen; neither new nor failed
+                raise
+            except QdrantAuthError as exc:
+                fatal = QdrantAuthError(f"{exc} (while loading filing {item.doc_id!r}, after "
+                                        f"{stats.docs_done} filing(s) loaded in this run)")
+                stats.bump(item.payload)
+                raise fatal from exc
+            except Exception as exc:  # noqa: BLE001 — not loaded: no record, spool kept
+                stats.docs_failed += 1
+                stats.errors.append((item.doc_id, f"{type(exc).__name__}: {exc}"))
+                stats.bump(item.payload, failed=1)
+                if on_progress:
+                    on_progress(stats, item, "error")
+                continue
+            if not keep_spool:
+                path.unlink(missing_ok=True)
+            stats.chunks += n
+            stats.coverage_lines += int(points.coverage.get("lines", 0))
+            stats.coverage_missing += int(points.coverage.get("missing", 0))
+            if n == 0:
+                stats.docs_empty += 1
+                stats.bump(item.payload)
+                status = "empty"
+            else:
+                stats.docs_done += 1
+                stats.bump(item.payload, new=1)
+                status = "loaded"
+            if on_progress:
+                on_progress(stats, item, status)
+    except Exception as exc:
+        _attach(exc, stats)
+        raise
+    return stats
+
+
+def _remove_spool(spool_dir: Path, doc_id: str) -> None:
+    try:
+        spool_path(spool_dir, doc_id).unlink(missing_ok=True)
+    except ValueError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# The pipeline
+# ---------------------------------------------------------------------------
+@dataclass
+class PipelineResult:
+    work: list
+    refused: list
+    embed: StageStats
+    load: StageStats
+
+
+def run_pipeline(conn, *, corpus: str, collection: str, doc_types: Sequence[str],
+                 year_min: int | None, year_max: int | None, limit: int | None,
+                 work_path: str | os.PathLike, spool_dir: str | os.PathLike,
+                 corpus_root: str | os.PathLike, embedder, sparse, options: ChunkingOptions,
+                 tokenizer, skip: Sequence[str], store, layout: CollectionLayout, ledger,
+                 identity: CollectionIdentity, dim: int,
+                 max_missing_lines: int = DEFAULT_MAX_MISSING_LINES,
+                 check_digit_lines: bool = DEFAULT_CHECK_DIGIT_LINES,
+                 keep_spool: bool = DEFAULT_KEEP_SPOOL, batch_size: int | None = None,
+                 guard: Optional[Callable[[], None]] = None, ingestion_date: str | None = None,
+                 on_stage: Optional[Callable[[str, Any], None]] = None,
+                 on_progress=None) -> PipelineResult:
+    """:func:`plan_work`, :func:`write_work` to ``work_path``, :func:`embed_work` and
+    :func:`load_work` of what :func:`read_work` reads back, on one host: the same work file,
+    spools, points and ledger records as the three stages run one after the other.
+
+    Before anything is embedded, the collection's recorded identity is checked against
+    ``identity`` (:func:`check_identity`): a run whose settings differ from the collection's
+    stops there instead of embedding spools every load would refuse. ``on_stage(name, value)``
+    is called after each stage (``"plan"`` with the work list, ``"embed"`` and ``"load"`` with
+    their statistics).
+    """
+    check_identity(store, collection, identity)
+    refused: list = []
+    work = plan_work(conn, corpus=corpus, collection=collection, doc_types=doc_types,
+                     year_min=year_min, year_max=year_max, limit=limit, refused=refused)
+    write_work(work_path, work)
+    if on_stage:
+        on_stage("plan", work)
+    embed_stats = embed_work(read_work(work_path), corpus_root=corpus_root, spool_dir=spool_dir,
+                             embedder=embedder, sparse=sparse, options=options,
+                             tokenizer=tokenizer, skip=skip, max_missing_lines=max_missing_lines,
+                             check_digit_lines=check_digit_lines, layout=layout,
+                             ingestion_date=ingestion_date, on_progress=on_progress)
+    if on_stage:
+        on_stage("embed", embed_stats)
+    load_stats = load_work(read_work(work_path), spool_dir=spool_dir, store=store,
+                           collection=collection, layout=layout, ledger=ledger,
+                           identity=identity, dim=dim, keep_spool=keep_spool,
+                           batch_size=batch_size, guard=guard, on_progress=on_progress)
+    if on_stage:
+        on_stage("load", load_stats)
+    return PipelineResult(work=work, refused=refused, embed=embed_stats, load=load_stats)

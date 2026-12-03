@@ -319,13 +319,29 @@ def resolve_local_path(corpus: str, local_path: str) -> Path:
     the root all the same, through a symbolic link under it (resolved: the
     root's own links are followed too), raises it as well.
     """
+    check_local_path(corpus, local_path)
+    return join_local_path(corpus_root(corpus), local_path, corpus)
+
+
+def check_local_path(corpus: str, local_path: str, *, field: str = "local_path") -> None:
+    """Raise :class:`BadLocalPath` when the documents contract refuses
+    ``local_path`` (``field`` names it in the message)."""
     if not isinstance(local_path, str) or is_bad_local_path(local_path, transition=False):
-        raise BadLocalPath(f"the documents contract refuses local_path {local_path!r} "
+        raise BadLocalPath(f"the documents contract refuses {field} {local_path!r} "
                            f"(corpus {corpus!r}): not a plain path relative to the corpus "
                            "data root; nothing is read")
-    root = corpus_root(corpus)
-    path = root / local_path
-    if not path.resolve().is_relative_to(_resolved(root)):
-        raise BadLocalPath(f"local_path {local_path!r} (corpus {corpus!r}) leaves the corpus "
+
+
+def join_local_path(root: Path, local_path: str, corpus: str, *,
+                    field: str = "local_path") -> Path:
+    """``root / local_path`` for a path relative to the corpus data root
+    ``root`` given explicitly (the embed stage, on a host whose root is not
+    in the environment). The same refusals as :func:`resolve_local_path`:
+    :class:`BadLocalPath` for a path the contract refuses or one that leaves
+    ``root`` through a symbolic link."""
+    check_local_path(corpus, local_path, field=field)
+    path = Path(root) / local_path
+    if not path.resolve().is_relative_to(_resolved(Path(root))):
+        raise BadLocalPath(f"{field} {local_path!r} (corpus {corpus!r}) leaves the corpus "
                            f"data root {root} through a symbolic link; nothing is read")
     return path

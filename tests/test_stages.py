@@ -1,0 +1,794 @@
+"""The plan / embed / load stages of the company filings (``data_orchestrator.stages``).
+
+Offline: fake vault rows (``DescribedFakeConn``), a local Qdrant (``QdrantStore.local``), the
+engine's ``FakeEmbedder``, a fake BM25 encoder and a fake word tokenizer.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+import pytest
+from qdrant_client import models
+from rag_engine.chunking import ChunkingOptions
+from rag_engine.embedding import FakeEmbedder, ModelSpec
+from rag_engine.schema import point_id
+from rag_engine.spool import SpoolError, read_spool
+from rag_engine.store import CollectionLayout, QdrantStore
+
+from data_orchestrator import stages
+from data_orchestrator.core import FatalRunError
+from data_orchestrator.sources.vault import _SELECT_COLUMNS
+
+from .conftest import DescribedFakeConn
+
+# The local Qdrant of these tests creates no real payload index, and says so.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:Payload indexes have no effect in the local Qdrant:UserWarning")
+
+CORPUS = "company"
+COLLECTION = "company-e5b-v2"
+LAYOUT = CollectionLayout()
+DIM = 8
+SPEC = ModelSpec(name="fake/e5", dim=DIM, passage_prefix="passage: ", query_prefix="query: ")
+SKIP = ("EX-31", "EX-32", "EX-10")
+
+ITEM1 = ("# Item 1. Business\n\nContoso builds cloud software for small businesses and sells it "
+         "by subscription through partners in many countries.\n\n")
+ITEM4 = "# Item 4. Mine Safety Disclosures\n\nNot applicable.\n\n"   # short: needs min_chunk_word_count=0
+ITEM7 = ("# Item 7. Management's Discussion and Analysis\n\nRevenue grew 12 % in fiscal year 2025, "
+         "driven by cloud services and by the new analytics suite.\n\n")
+EX31 = "# EX-31.1 — Certification\n\nI, Jane Doe, certify that I have reviewed this report.\n"
+
+
+class FakeTokenizer:
+    """One token per whitespace word, plus two special tokens."""
+
+    def encode(self, text: str) -> list[int]:
+        return [0] * (len(text.split()) + 2)
+
+
+class FakeSparse:
+    """A BM25-like encoder: one index per distinct word (a hash), weight = count."""
+
+    def __init__(self, avg_len: float = 256.0):
+        self.avg_len = avg_len
+        self.calls = 0
+
+    @property
+    def parameters(self) -> dict:
+        return {"model": "Qdrant/bm25", "revision": "f" * 40, "language": "english",
+                "k": 1.2, "b": 0.75, "avg_len": self.avg_len, "token_max_length": 40}
+
+    def encode_passages(self, texts):
+        self.calls += 1
+        out = []
+        for text in texts:
+            counts: dict[int, float] = {}
+            for word in text.lower().split():
+                index = sum(word.encode()) * 31 + len(word)
+                counts[index] = counts.get(index, 0.0) + 1.0
+            indices = sorted(counts)
+            out.append(models.SparseVector(indices=indices, values=[counts[i] for i in indices]))
+        return out
+
+    def encode_query(self, text):  # pragma: no cover - not used by the stages
+        return self.encode_passages([text])[0]
+
+
+class MemoryLedger:
+    """The ledger interface (``in``, ``len``, ``mark``) in memory, recording each mark."""
+
+    def __init__(self, done=()):
+        self._done = set(done)
+        self.marks: list[tuple[str, int, dict]] = []
+
+    def __contains__(self, doc_id):
+        return doc_id in self._done
+
+    def __len__(self):
+        return len(self._done)
+
+    def mark(self, doc_id, chunks, payload=None):
+        self.marks.append((doc_id, chunks, dict(payload or {})))
+        self._done.add(doc_id)
+
+
+def _filing(root: Path, doc_id: str, parts, *, year=2025, sidecar=True, schema=1):
+    """Write ``raw/<cik>/A1/<year>/<doc_id>.md`` and its sidecar; return their relative paths."""
+    rel = Path("raw") / "0000000001" / "A1" / str(year)
+    folder = root / rel
+    folder.mkdir(parents=True, exist_ok=True)
+    markdown = "".join(text for _, _, text in parts)
+    (folder / f"{doc_id}.md").write_text(markdown, encoding="utf-8", newline="")
+    sections, start = [], 0
+    for name, kind, text in parts:
+        sections.append({"name": name, "kind": kind, "start": start, "end": start + len(text),
+                         "source": "x.htm"})
+        start += len(text)
+    if sidecar:
+        (folder / f"{doc_id}.sections.json").write_text(
+            json.dumps({"schema": schema, "title": "t", "form": "10-K", "sections": sections}),
+            encoding="utf-8")
+    return str(rel / f"{doc_id}.md"), str(rel / f"{doc_id}.sections.json")
+
+
+PARTS = [("Item 1", "item", ITEM1), ("Item 4", "item", ITEM4), ("Item 7", "item", ITEM7),
+         ("EX-31.1", "exhibit", EX31)]
+
+
+def _payload(doc_id, **over):
+    payload = {"doc_id": doc_id, "corpus": CORPUS, "source_code": "sec", "doc_type": "A1",
+               "date": "2025-07-30", "year": 2025, "company": "CONTOSO CORP",
+               "sec_form": "10-K", "period_of_report": "2025-06-30",
+               "entity_scheme": "cik", "entity_value": "0000000001"}
+    payload.update(over)
+    return payload
+
+
+def _item(root, doc_id, parts=PARTS, **over) -> stages.WorkItem:
+    md, side = _filing(root, doc_id, parts)
+    payload = _payload(doc_id, **over)
+    return stages.WorkItem(doc_id=doc_id, local_path=md, sections_path=side, payload=payload,
+                           title=stages.filing_title_of(payload))
+
+
+@pytest.fixture()
+def corpus_root(tmp_path):
+    root = tmp_path / "corpus"
+    root.mkdir()
+    return root
+
+
+@pytest.fixture()
+def spool_dir(tmp_path):
+    return tmp_path / "spool"
+
+
+def _embed(items, corpus_root, spool_dir, *, embedder=None, sparse=None, options=None, **kw):
+    return stages.embed_work(
+        items, corpus_root=corpus_root, spool_dir=spool_dir,
+        embedder=embedder or FakeEmbedder(SPEC), sparse=sparse or FakeSparse(),
+        options=options or stages.production_chunking(), tokenizer=FakeTokenizer(),
+        skip=SKIP, **kw)
+
+
+def _identity(sparse=None):
+    return stages.CollectionIdentity(
+        model=SPEC.name, model_revision=stages.dense_model_revision(SPEC.name),
+        chunking="v2", sparse_parameters=(sparse or FakeSparse()).parameters)
+
+
+def _load(items, spool_dir, store, ledger, *, identity=None, **kw):
+    return stages.load_work(items, spool_dir=spool_dir, store=store, collection=COLLECTION,
+                            layout=LAYOUT, ledger=ledger, identity=identity or _identity(),
+                            dim=DIM, **kw)
+
+
+def _points(store, collection=COLLECTION):
+    points, _ = store.client.scroll(collection, limit=1000, with_payload=True, with_vectors=True)
+    return sorted(points, key=lambda p: p.id)
+
+
+# ---------------------------------------------------------------------------
+# Title and production profile
+# ---------------------------------------------------------------------------
+def test_filing_title_is_the_mcp_format():
+    assert stages.filing_title("MICROSOFT CORP", "10-K", "2022-06-30", "2022-07-28") == (
+        "MICROSOFT CORP 10-K for the period ended 2022-06-30, filed 2022-07-28")
+    assert stages.filing_title("MICROSOFT CORP", "10-K", None, "2022-07-28") == (
+        "MICROSOFT CORP 10-K, filed 2022-07-28")
+    assert stages.filing_title("MICROSOFT CORP", "10-K", "", "2022-07-28") == (
+        "MICROSOFT CORP 10-K, filed 2022-07-28")
+    assert stages.filing_title("MICROSOFT CORP", "10-K", "2022-06-30", None) == (
+        "MICROSOFT CORP 10-K for the period ended 2022-06-30")
+
+
+def test_filing_title_of_a_real_manifest_payload_equals_its_sidecar_title():
+    """The 0.6.0 manifest fields (company, sec_form, period_of_report, date = filed) give the
+    title company-corpus writes in the sidecar."""
+    payload = {"company": "MICROSOFT CORP", "sec_form": "10-K", "period_of_report": "2022-06-30",
+               "date": "2022-07-28", "title": "MICROSOFT CORP 10-K — 10-K"}
+    assert stages.filing_title_of(payload) == (
+        "MICROSOFT CORP 10-K for the period ended 2022-06-30, filed 2022-07-28")
+
+
+@pytest.mark.parametrize("missing", ["company", "sec_form"])
+def test_filing_title_of_needs_company_and_form(missing):
+    payload = _payload("d1")
+    payload[missing] = "  "
+    with pytest.raises(ValueError, match=missing):
+        stages.filing_title_of(payload)
+
+
+def test_production_chunking_is_v2_keeping_short_chunks():
+    options = stages.production_chunking()
+    assert options == dataclasses.replace(ChunkingOptions.v2(), min_chunk_word_count=0)
+    assert options.version == "v2"
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+def test_stage_settings_defaults():
+    settings = stages.stage_settings({})
+    assert settings.max_missing_lines == 0
+    assert settings.check_digit_lines is True
+    assert settings.keep_spool is False
+    assert settings.skipped_exhibit_types == ("EX-31", "EX-32", "EX-10")
+
+
+def test_stage_settings_read_the_environment():
+    settings = stages.stage_settings({
+        stages.MAX_MISSING_LINES_ENV: " 3 ", stages.CHECK_DIGIT_LINES_ENV: "false",
+        stages.KEEP_SPOOL_ENV: "yes", "DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES": "none"})
+    assert (settings.max_missing_lines, settings.check_digit_lines, settings.keep_spool,
+            settings.skipped_exhibit_types) == (3, False, True, ())
+
+
+@pytest.mark.parametrize("env,value", [
+    ("DATA_ORCHESTRATOR_COVERAGE_MAX_MISSING_LINES", "-1"),
+    ("DATA_ORCHESTRATOR_COVERAGE_MAX_MISSING_LINES", "1.5"),
+    ("DATA_ORCHESTRATOR_COVERAGE_MAX_MISSING_LINES", "two"),
+    ("DATA_ORCHESTRATOR_COVERAGE_CHECK_DIGIT_LINES", "maybe"),
+    ("DATA_ORCHESTRATOR_KEEP_SPOOL", "2"),
+    ("DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES", "Item 7"),
+])
+def test_stage_settings_refuse_a_bad_value_naming_the_variable(env, value):
+    with pytest.raises(ValueError, match=env):
+        stages.stage_settings({env: value})
+
+
+# ---------------------------------------------------------------------------
+# Work list
+# ---------------------------------------------------------------------------
+def _row(doc_id="d1", **over):
+    row = {
+        "doc_id": doc_id, "corpus": CORPUS, "source_code": "sec", "doc_type": "A1",
+        "title": "CONTOSO CORP 10-K — 10-K", "date": date(2025, 7, 30), "year": 2025,
+        "language": "en", "sha256": "ab", "provenance": "edgar_submissions",
+        "document_url": "https://www.sec.gov/x.htm", "source_url": "https://www.sec.gov/i.htm",
+        "mime_type": "text/markdown", "date_precision": "day", "date_kind": "publication",
+        "entity_scheme": "cik", "entity_value": "0000000001",
+        "local_path": f"raw/0000000001/A1/2025/{doc_id}.md",
+        "extra": {"company": "CONTOSO CORP", "sec_form": "10-K", "period_of_report": "2025-06-30",
+                  "cik": "0000000001", "accepted_at": "2025-07-30T16:06:19-04:00",
+                  "markdown_path": f"raw/0000000001/A1/2025/{doc_id}.md",
+                  "sections_path": f"raw/0000000001/A1/2025/{doc_id}.sections.json",
+                  "sources": [{"seq": 1, "type": "10-K"}]},
+    }
+    row.update(over)
+    return row
+
+
+def _conn(rows):
+    return DescribedFakeConn(rows=[tuple(r[c] for c in _SELECT_COLUMNS) for r in rows],
+                             columns=_SELECT_COLUMNS)
+
+
+def test_plan_selects_unindexed_a1_in_years():
+    conn = _conn([_row("d1"), _row("d2")])
+    work = stages.plan_work(conn, corpus=CORPUS, collection=COLLECTION, doc_types=("A1",),
+                            year_min=2016, year_max=2025, limit=None)
+    sql, params = conn.executed[0]
+    assert "LEFT JOIN rag_ingestions r" in sql and "r.doc_id IS NULL" in sql
+    assert params["collection"] == COLLECTION and params["corpus"] == CORPUS
+    assert params["doctypes"] == ["A1"]
+    assert (params["year_min"], params["year_max"]) == (2016, 2025)
+    assert params["supported_mimes"] == ["text/markdown"]          # Markdown filings only
+    assert [w.doc_id for w in work] == ["d1", "d2"]
+    first = work[0]
+    assert first.local_path == "raw/0000000001/A1/2025/d1.md"
+    assert first.sections_path == "raw/0000000001/A1/2025/d1.sections.json"
+    assert first.title == "CONTOSO CORP 10-K for the period ended 2025-06-30, filed 2025-07-30"
+    for key in ("sources", "sections_path", "markdown_path"):     # never in a payload
+        assert key not in first.payload
+    assert first.payload["accepted_at"] == "2025-07-30T16:06:19-04:00"
+    assert first.payload["date"] == "2025-07-30"
+
+
+def test_plan_limit_caps_the_work_list():
+    conn = _conn([_row("d1"), _row("d2"), _row("d3")])
+    work = stages.plan_work(conn, corpus=CORPUS, collection=COLLECTION, doc_types=("A1",),
+                            year_min=None, year_max=None, limit=2)
+    assert [w.doc_id for w in work] == ["d1", "d2"]
+
+
+def test_plan_names_the_rows_it_cannot_plan_and_goes_on():
+    no_sidecar = _row("d2")
+    no_sidecar["extra"] = {k: v for k, v in no_sidecar["extra"].items() if k != "sections_path"}
+    bad_path = _row("d3", local_path="/etc/passwd.md")
+    bad_sidecar = _row("d4")
+    bad_sidecar["extra"] = {**bad_sidecar["extra"], "sections_path": "../x.sections.json"}
+    no_company = _row("d5")
+    no_company["extra"] = {k: v for k, v in no_company["extra"].items() if k != "company"}
+    refused: list = []
+    work = stages.plan_work(_conn([_row("d1"), no_sidecar, bad_path, bad_sidecar, no_company,
+                                   _row("d6")]),
+                            corpus=CORPUS, collection=COLLECTION, doc_types=("A1",),
+                            year_min=None, year_max=None, limit=None, refused=refused)
+    assert [w.doc_id for w in work] == ["d1", "d6"]
+    reasons = dict(refused)
+    assert set(reasons) == {"d2", "d3", "d4", "d5"}
+    assert "sections_path" in reasons["d2"]
+    assert "local_path" in reasons["d3"]
+    assert "sections_path" in reasons["d4"]
+    assert "company" in reasons["d5"]
+
+
+def test_the_work_file_round_trips(tmp_path, corpus_root):
+    items = [_item(corpus_root, "d1"), _item(corpus_root, "d2", period_of_report=None)]
+    path = tmp_path / "work.jsonl"
+    stages.write_work(path, items)
+    assert stages.read_work(path) == items
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_read_work_names_a_bad_line(tmp_path):
+    path = tmp_path / "work.jsonl"
+    path.write_text('{"doc_id": "d1"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="line 1"):
+        stages.read_work(path)
+
+
+# ---------------------------------------------------------------------------
+# embed
+# ---------------------------------------------------------------------------
+def test_embed_without_vault_or_qdrant(monkeypatch, corpus_root, spool_dir):
+    """embed needs no vault and no Qdrant: both raise if touched."""
+    import psycopg2
+
+    from data_orchestrator import vault
+
+    def touched(*a, **k):
+        raise AssertionError("embed touched the vault or Qdrant")
+
+    monkeypatch.setattr(psycopg2, "connect", touched)
+    monkeypatch.setattr(vault, "connect", touched)
+    monkeypatch.setattr(QdrantStore, "__init__", touched)
+    monkeypatch.setattr(QdrantStore, "local", touched)
+    stats = _embed([_item(corpus_root, "d1")], corpus_root, spool_dir)
+    assert (stats.docs_seen, stats.docs_done, stats.docs_failed) == (1, 1, 0)
+    points, meta = read_spool(stages.spool_path(spool_dir, "d1"))
+    assert meta["doc_id"] == "d1" and meta["chunking"] == "v2"
+    assert meta["sparse_parameters"] == FakeSparse().parameters
+    assert meta["model"] == SPEC.name
+    assert stats.chunks == len(points.ids) > 0
+
+
+def test_embed_writes_section_points_with_the_title_and_skips_exhibits(corpus_root, spool_dir):
+    item = _item(corpus_root, "d1")
+    _embed([item], corpus_root, spool_dir)
+    points, _ = read_spool(stages.spool_path(spool_dir, "d1"))
+    sections = [p["section"] for p in points.payloads]
+    assert "EX-31.1" not in sections                       # skipped exhibit type
+    assert {"Item 1", "Item 4", "Item 7"} <= set(sections)  # Item 4 kept: min_chunk_word_count=0
+    assert points.coverage["skipped_sections"] == ["EX-31.1"]
+    assert all(p["context"].startswith(item.title) for p in points.payloads)
+    assert points.ids == [point_id("d1", 0, n) for n in range(len(points.ids))]
+    assert points.payloads[0]["filename"] == "d1.md"
+    assert points.payloads[0]["company"] == "CONTOSO CORP"
+
+
+def test_embed_resumes_and_rewrites_bad_spool(corpus_root, spool_dir):
+    items = [_item(corpus_root, "d1"), _item(corpus_root, "d2")]
+    _embed(items, corpus_root, spool_dir)
+    embedder = FakeEmbedder(SPEC)
+    again = _embed(items, corpus_root, spool_dir, embedder=embedder)
+    assert (again.docs_skipped, again.docs_done, embedder.calls) == (2, 0, [])
+
+    # A spool truncated by a killed process is rewritten, the other one is kept.
+    bad = stages.spool_path(spool_dir, "d2")
+    bad.write_bytes(bad.read_bytes()[:100])
+    with pytest.raises(SpoolError):
+        read_spool(bad)
+    embedder = FakeEmbedder(SPEC)
+    third = _embed(items, corpus_root, spool_dir, embedder=embedder)
+    assert (third.docs_skipped, third.docs_done, third.spools_rewritten) == (1, 1, 1)
+    read_spool(bad)  # whole again
+    assert embedder.calls and all("Contoso" in c or "Revenue" in c or "Not applicable" in c
+                                  or "Item" in c for c in embedder.calls)
+
+
+def test_embed_rewrites_a_spool_of_other_sparse_parameters(corpus_root, spool_dir):
+    items = [_item(corpus_root, "d1")]
+    _embed(items, corpus_root, spool_dir, sparse=FakeSparse(avg_len=256.0))
+    stats = _embed(items, corpus_root, spool_dir, sparse=FakeSparse(avg_len=80.0))
+    assert (stats.docs_done, stats.spools_rewritten) == (1, 1)
+    _, meta = read_spool(stages.spool_path(spool_dir, "d1"))
+    assert meta["sparse_parameters"]["avg_len"] == 80.0
+
+
+def test_coverage_refusal_counted_no_spool(corpus_root, spool_dir):
+    """Under plain v2 (min_chunk_word_count=15) the short Item 4 gives no chunk: the coverage
+    gate refuses the filing; it is counted apart, named, and gets no spool."""
+    items = [_item(corpus_root, "d1"), _item(corpus_root, "d2",
+                                             parts=[("Item 1", "item", ITEM1),
+                                                    ("Item 7", "item", ITEM7)])]
+    stats = _embed(items, corpus_root, spool_dir, options=ChunkingOptions.v2())
+    assert (stats.docs_refused_coverage, stats.docs_failed, stats.docs_done) == (1, 0, 1)
+    assert [doc_id for doc_id, _ in stats.refused_coverage] == ["d1"]
+    assert "Item 4" in stats.refused_coverage[0][1]
+    assert not stages.spool_path(spool_dir, "d1").exists()
+    assert stages.spool_path(spool_dir, "d2").exists()
+
+
+def test_coverage_max_missing_lines_is_a_parameter(corpus_root, spool_dir):
+    items = [_item(corpus_root, "d1")]
+    stats = _embed(items, corpus_root, spool_dir, options=ChunkingOptions.v2(),
+                   max_missing_lines=5)
+    assert (stats.docs_refused_coverage, stats.docs_done) == (0, 1)
+
+
+def test_a_coverage_refusal_removes_a_stale_spool(corpus_root, spool_dir):
+    items = [_item(corpus_root, "d1")]
+    _embed(items, corpus_root, spool_dir)  # production profile: spooled
+    path = stages.spool_path(spool_dir, "d1")
+    path.write_bytes(b"not a spool")       # unreadable: embed redoes it
+    stats = _embed(items, corpus_root, spool_dir, options=ChunkingOptions.v2())
+    assert stats.docs_refused_coverage == 1
+    assert not path.exists()
+
+
+def test_a_filing_without_sidecar_or_tiling_is_named_and_the_run_goes_on(corpus_root, spool_dir):
+    ok = _item(corpus_root, "d1")
+    no_sidecar = _item(corpus_root, "d2")
+    (corpus_root / no_sidecar.sections_path).unlink()
+    gap = _item(corpus_root, "d3")
+    side = corpus_root / gap.sections_path
+    data = json.loads(side.read_text(encoding="utf-8"))
+    data["sections"][1]["start"] += 1      # a gap: the sections no longer tile the Markdown
+    side.write_text(json.dumps(data), encoding="utf-8")
+    old_schema = _item(corpus_root, "d4")
+    side = corpus_root / old_schema.sections_path
+    data = json.loads(side.read_text(encoding="utf-8"))
+    data["schema"] = 2
+    side.write_text(json.dumps(data), encoding="utf-8")
+    no_md = _item(corpus_root, "d5")
+    (corpus_root / no_md.local_path).unlink()
+
+    stats = _embed([no_sidecar, gap, old_schema, no_md, ok], corpus_root, spool_dir)
+    assert (stats.docs_done, stats.docs_failed) == (1, 4)
+    errors = dict(stats.errors)
+    assert set(errors) == {"d2", "d3", "d4", "d5"}
+    assert "sections.json" in errors["d2"]
+    assert "tile" in errors["d3"]
+    assert "schema" in errors["d4"]
+    assert "d5.md" in errors["d5"]
+    assert [p.name for p in sorted(spool_dir.iterdir())] == ["d1.npz"]
+
+
+def test_embed_refuses_a_path_leaving_the_corpus_root(corpus_root, spool_dir):
+    item = dataclasses.replace(_item(corpus_root, "d1"), local_path="../outside.md")
+    stats = _embed([item], corpus_root, spool_dir)
+    assert stats.docs_failed == 1 and "local_path" in stats.errors[0][1]
+
+
+def test_spool_path_refuses_a_doc_id_that_is_no_file_name(spool_dir):
+    for doc_id in ("../x", "a/b", "", ".hidden", "a\\b"):
+        with pytest.raises(ValueError, match="doc_id"):
+            stages.spool_path(spool_dir, doc_id)
+    assert stages.spool_path(spool_dir, "77ea34f459ed444b") == spool_dir / "77ea34f459ed444b.npz"
+
+
+# ---------------------------------------------------------------------------
+# load
+# ---------------------------------------------------------------------------
+@pytest.fixture()
+def store(tmp_path):
+    return QdrantStore.local(tmp_path / "qdrant")
+
+
+def test_load_marks_ledger_and_deletes_spool(corpus_root, spool_dir, store):
+    items = [_item(corpus_root, "d1"), _item(corpus_root, "d2")]
+    _embed(items, corpus_root, spool_dir)
+    ledger = MemoryLedger()
+    stats = _load(items, spool_dir, store, ledger)
+    assert (stats.docs_done, stats.docs_failed) == (2, 0)
+    assert [m[0] for m in ledger.marks] == ["d1", "d2"]
+    doc_id, chunks, payload = ledger.marks[0]
+    assert chunks > 0
+    assert payload["chunking"] == "v2"
+    assert payload["sparse"] == "Qdrant/bm25@" + "f" * 40
+    assert payload["source_code"] == "sec"
+    assert payload["coverage"]["chunks"] == chunks
+    assert set(payload["coverage"]) >= {"lines", "missing", "chunks"}
+    assert not any(spool_dir.iterdir())                       # spools deleted
+    points = _points(store)
+    assert len(points) == stats.chunks == sum(m[1] for m in ledger.marks)
+    assert set(points[0].vector) == {"dense", "bm25"}
+    assert {p.payload["doc_id"] for p in points} == {"d1", "d2"}
+    # The collection records what its vectors depend on.
+    recorded = stages.recorded_identity(store, COLLECTION)
+    assert recorded == _identity()
+
+
+def test_load_keep_spool(corpus_root, spool_dir, store):
+    items = [_item(corpus_root, "d1")]
+    _embed(items, corpus_root, spool_dir)
+    _load(items, spool_dir, store, MemoryLedger(), keep_spool=True)
+    assert stages.spool_path(spool_dir, "d1").exists()
+
+
+def test_load_skips_already_ingested(corpus_root, spool_dir, store):
+    items = [_item(corpus_root, "d1"), _item(corpus_root, "d2")]
+    _embed(items, corpus_root, spool_dir)
+    ledger = MemoryLedger(done={"d1"})
+    stats = _load(items, spool_dir, store, ledger)
+    assert (stats.docs_skipped, stats.docs_done) == (1, 1)
+    assert [m[0] for m in ledger.marks] == ["d2"]
+    assert {p.payload["doc_id"] for p in _points(store)} == {"d2"}
+
+
+def test_load_counts_a_filing_without_spool_apart(corpus_root, spool_dir, store):
+    items = [_item(corpus_root, "d1"), _item(corpus_root, "d2")]
+    _embed(items[:1], corpus_root, spool_dir)
+    ledger = MemoryLedger()
+    stats = _load(items, spool_dir, store, ledger)
+    assert (stats.docs_done, stats.docs_no_spool, stats.docs_failed) == (1, 1, 0)
+    assert [m[0] for m in ledger.marks] == ["d1"]
+
+
+def test_load_refuses_a_truncated_spool_by_name(corpus_root, spool_dir, store):
+    items = [_item(corpus_root, "d1"), _item(corpus_root, "d2")]
+    _embed(items, corpus_root, spool_dir)
+    bad = stages.spool_path(spool_dir, "d1")
+    bad.write_bytes(bad.read_bytes()[:200])
+    ledger = MemoryLedger()
+    stats = _load(items, spool_dir, store, ledger)
+    assert (stats.docs_done, stats.docs_failed) == (1, 1)
+    doc_id, message = stats.errors[0]
+    assert doc_id == "d1" and "SpoolError" in message and "unreadable" in message
+    assert [m[0] for m in ledger.marks] == ["d2"]
+    assert bad.exists()                                        # kept for the next run
+
+
+class FlakyStore:
+    """A store whose ``upsert`` raises once, after writing nothing."""
+
+    def __init__(self, store, fail_doc):
+        self._store = store
+        self._fail_doc = fail_doc
+        self.failed = False
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+    def upsert(self, collection, points, batch_size=None):
+        points = list(points)
+        if not self.failed and points and points[0].payload["doc_id"] == self._fail_doc:
+            self.failed = True
+            raise ConnectionError("Qdrant went away")
+        return self._store.upsert(collection, points, batch_size=batch_size)
+
+
+def test_a_load_that_raises_midway_marks_nothing_keeps_the_spool_and_the_rerun_completes(
+        corpus_root, spool_dir, store):
+    items = [_item(corpus_root, "d1"), _item(corpus_root, "d2"), _item(corpus_root, "d3")]
+    _embed(items, corpus_root, spool_dir)
+    ledger = MemoryLedger()
+    flaky = FlakyStore(store, "d2")
+    stats = _load(items, spool_dir, flaky, ledger)
+    assert (stats.docs_done, stats.docs_failed) == (2, 1)
+    assert stats.errors[0][0] == "d2" and "Qdrant went away" in stats.errors[0][1]
+    assert [m[0] for m in ledger.marks] == ["d1", "d3"]
+    assert [p.name for p in spool_dir.iterdir()] == ["d2.npz"]
+    again = _load(items, spool_dir, flaky, ledger)
+    assert (again.docs_skipped, again.docs_done, again.docs_failed) == (2, 1, 0)
+    assert [m[0] for m in ledger.marks] == ["d1", "d3", "d2"]
+    assert not any(spool_dir.iterdir())
+
+
+def test_a_ledger_failure_leaves_the_spool_for_the_next_run(corpus_root, spool_dir, store):
+    items = [_item(corpus_root, "d1")]
+    _embed(items, corpus_root, spool_dir)
+
+    class BrokenLedger(MemoryLedger):
+        def mark(self, doc_id, chunks, payload=None):
+            raise RuntimeError("FK violation")
+
+    stats = _load(items, spool_dir, store, BrokenLedger())
+    assert stats.docs_failed == 1 and "FK violation" in stats.errors[0][1]
+    assert stages.spool_path(spool_dir, "d1").exists()
+
+
+def test_a_fatal_ledger_error_ends_the_load(corpus_root, spool_dir, store):
+    items = [_item(corpus_root, "d1"), _item(corpus_root, "d2")]
+    _embed(items, corpus_root, spool_dir)
+
+    class LostLedger(MemoryLedger):
+        def mark(self, doc_id, chunks, payload=None):
+            raise FatalRunError("vault session lost")
+
+    with pytest.raises(FatalRunError) as info:
+        _load(items, spool_dir, store, LostLedger())
+    assert stages.interrupted_stage_stats(info.value).docs_seen == 1
+    assert stages.spool_path(spool_dir, "d1").exists()
+
+
+def test_sparse_parameter_mismatch_refused(corpus_root, spool_dir, store):
+    """The collection records the BM25 parameters of its first load; a spool encoded with
+    other parameters is refused (not loaded, not marked, kept)."""
+    first = [_item(corpus_root, "d1")]
+    _embed(first, corpus_root, spool_dir, sparse=FakeSparse(avg_len=256.0))
+    _load(first, spool_dir, store, MemoryLedger())
+    second = [_item(corpus_root, "d2")]
+    _embed(second, corpus_root, spool_dir, sparse=FakeSparse(avg_len=80.0))
+    ledger = MemoryLedger()
+    stats = _load(second, spool_dir, store, ledger, identity=_identity(FakeSparse(avg_len=80.0)))
+    assert (stats.docs_done, stats.docs_failed) == (0, 1)
+    message = stats.errors[0][1]
+    assert "identity" in message and "sparse_parameters" in message
+    assert ledger.marks == []
+    assert stages.spool_path(spool_dir, "d2").exists()
+    assert {p.payload["doc_id"] for p in _points(store)} == {"d1"}
+    assert stages.recorded_identity(store, COLLECTION).sparse_parameters["avg_len"] == 256.0
+
+
+def test_the_identity_is_recorded_only_once_a_spool_matches_it(corpus_root, spool_dir, store):
+    items = [_item(corpus_root, "d1")]
+    _embed(items, corpus_root, spool_dir, sparse=FakeSparse(avg_len=80.0))
+    stats = _load(items, spool_dir, store, MemoryLedger())   # local identity: avg_len 256
+    assert stats.docs_failed == 1
+    assert stages.recorded_identity(store, COLLECTION) is None
+
+
+def test_load_refuses_a_collection_with_points_and_no_recorded_identity(corpus_root, spool_dir,
+                                                                        store):
+    items = [_item(corpus_root, "d1")]
+    _embed(items, corpus_root, spool_dir)
+    _load(items, spool_dir, store, MemoryLedger(), keep_spool=True)
+    store.client.update_collection(COLLECTION, metadata={stages.IDENTITY_METADATA_KEY: None})
+    assert stages.recorded_identity(store, COLLECTION) is None
+    with pytest.raises(stages.CollectionIdentityError, match="no recorded identity"):
+        _load(items, spool_dir, store, MemoryLedger())
+
+
+def test_check_identity_refuses_local_settings_that_differ(corpus_root, spool_dir, store):
+    items = [_item(corpus_root, "d1")]
+    _embed(items, corpus_root, spool_dir)
+    _load(items, spool_dir, store, MemoryLedger())
+    stages.check_identity(store, COLLECTION, _identity())   # same: fine
+    with pytest.raises(stages.CollectionIdentityError, match="avg_len"):
+        stages.check_identity(store, COLLECTION, _identity(FakeSparse(avg_len=80.0)))
+    stages.check_identity(store, "missing-collection", _identity())   # nothing recorded: fine
+
+
+def test_a_zero_chunk_spool_removes_the_points_and_is_marked_empty(corpus_root, spool_dir, store):
+    items = [_item(corpus_root, "d1")]
+    _embed(items, corpus_root, spool_dir)
+    _load(items, spool_dir, store, MemoryLedger())
+    assert _points(store)
+    empty = [_item(corpus_root, "d1", parts=[("EX-31.1", "exhibit", EX31)])]  # all skipped
+    _embed(empty, corpus_root, spool_dir)
+    ledger = MemoryLedger()
+    stats = _load(empty, spool_dir, store, ledger)
+    assert (stats.docs_empty, stats.docs_done) == (1, 0)
+    assert ledger.marks[0][:2] == ("d1", 0)
+    assert _points(store) == []
+
+
+def test_load_creates_the_hybrid_collection_with_the_company_indexes(corpus_root, spool_dir,
+                                                                     store, monkeypatch):
+    calls = []
+    from data_orchestrator import core
+
+    real = core.prepare_collection
+
+    def spy(*a, **k):
+        calls.append((a[1:], k))
+        return real(*a, **k)
+
+    monkeypatch.setattr(stages, "prepare_collection", spy)
+    _load([], spool_dir, store, MemoryLedger())
+    assert calls == [((COLLECTION, DIM), {"layout": LAYOUT})]
+
+
+def test_load_checks_the_lock_before_each_filing(corpus_root, spool_dir, store):
+    items = [_item(corpus_root, "d1"), _item(corpus_root, "d2")]
+    _embed(items, corpus_root, spool_dir)
+    seen = []
+
+    def guard():
+        seen.append(len(seen))
+        if len(seen) == 2:
+            raise FatalRunError("lock lost")
+
+    with pytest.raises(FatalRunError, match="lock lost"):
+        _load(items, spool_dir, store, MemoryLedger(), guard=guard)
+    assert stages.spool_path(spool_dir, "d2").exists()
+
+
+# ---------------------------------------------------------------------------
+# The pipeline
+# ---------------------------------------------------------------------------
+def _vectors(points):
+    return [(p.id, p.payload["text"], p.payload["section"],
+             np.round(np.asarray(p.vector["dense"]), 5).tolist(),
+             list(p.vector["bm25"].indices)) for p in points]
+
+
+def test_pipeline_equals_three_stages(tmp_path, corpus_root):
+    _filing(corpus_root, "d1", PARTS)
+    _filing(corpus_root, "d2", PARTS[:3])
+    rows = [_row("d1"), _row("d2")]
+    when = "2026-12-03T10:00:00"
+
+    # Three stages, through the work file.
+    store_a = QdrantStore.local(tmp_path / "qa")
+    ledger_a = MemoryLedger()
+    work = stages.plan_work(_conn(rows), corpus=CORPUS, collection=COLLECTION,
+                            doc_types=("A1",), year_min=2016, year_max=2025, limit=None)
+    stages.write_work(tmp_path / "work-a.jsonl", work)
+    stages.embed_work(stages.read_work(tmp_path / "work-a.jsonl"), corpus_root=corpus_root,
+                      spool_dir=tmp_path / "spool-a", embedder=FakeEmbedder(SPEC),
+                      sparse=FakeSparse(), options=stages.production_chunking(),
+                      tokenizer=FakeTokenizer(), skip=SKIP, ingestion_date=when)
+    stages.load_work(stages.read_work(tmp_path / "work-a.jsonl"), spool_dir=tmp_path / "spool-a",
+                     store=store_a, collection=COLLECTION, layout=LAYOUT, ledger=ledger_a,
+                     identity=_identity(), dim=DIM)
+
+    # The pipeline.
+    store_b = QdrantStore.local(tmp_path / "qb")
+    ledger_b = MemoryLedger()
+    result = stages.run_pipeline(
+        _conn(rows), corpus=CORPUS, collection=COLLECTION, doc_types=("A1",), year_min=2016,
+        year_max=2025, limit=None, work_path=tmp_path / "work-b.jsonl",
+        spool_dir=tmp_path / "spool-b", corpus_root=corpus_root, embedder=FakeEmbedder(SPEC),
+        sparse=FakeSparse(), options=stages.production_chunking(), tokenizer=FakeTokenizer(),
+        skip=SKIP, store=store_b, layout=LAYOUT, ledger=ledger_b, identity=_identity(), dim=DIM,
+        ingestion_date=when)
+    assert result.load.docs_done == 2
+    assert [w.doc_id for w in result.work] == ["d1", "d2"]
+    assert (tmp_path / "work-a.jsonl").read_bytes() == (tmp_path / "work-b.jsonl").read_bytes()
+    assert ledger_a.marks == ledger_b.marks
+    points_a, points_b = _points(store_a), _points(store_b)
+    assert [p.payload for p in points_a] == [p.payload for p in points_b]
+    assert _vectors(points_a) == _vectors(points_b)
+
+
+def test_pipeline_refuses_settings_that_differ_from_the_collection_before_embedding(
+        tmp_path, corpus_root, store):
+    _filing(corpus_root, "d1", PARTS)
+    items = [_item(corpus_root, "d1")]
+    _embed(items, corpus_root, tmp_path / "s0")
+    _load(items, tmp_path / "s0", store, MemoryLedger())
+    embedder = FakeEmbedder(SPEC)
+    with pytest.raises(stages.CollectionIdentityError):
+        stages.run_pipeline(
+            _conn([_row("d2")]), corpus=CORPUS, collection=COLLECTION, doc_types=("A1",),
+            year_min=None, year_max=None, limit=None, work_path=tmp_path / "w.jsonl",
+            spool_dir=tmp_path / "s1", corpus_root=corpus_root, embedder=embedder,
+            sparse=FakeSparse(avg_len=80.0), options=stages.production_chunking(),
+            tokenizer=FakeTokenizer(), skip=SKIP, store=store, layout=LAYOUT,
+            ledger=MemoryLedger(), identity=_identity(FakeSparse(avg_len=80.0)), dim=DIM)
+    assert embedder.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Identity helpers
+# ---------------------------------------------------------------------------
+def test_sparse_parameters_of_the_settings_have_the_encoder_keys():
+    from rag_engine.config import Settings
+
+    params = stages.sparse_parameters(Settings(sparse_avg_len=91.5))
+    assert set(params) == set(FakeSparse().parameters)
+    assert params["avg_len"] == 91.5 and params["model"] == "Qdrant/bm25"
+    assert isinstance(params["k"], float) and isinstance(params["token_max_length"], int)
+
+
+def test_dense_model_revision_is_the_pinned_one_or_unpinned():
+    from rag_engine.embedding import ONNX_MODELS
+
+    pinned = ONNX_MODELS["intfloat/multilingual-e5-base"].revision
+    assert stages.dense_model_revision("intfloat/multilingual-e5-base") == pinned
+    assert stages.dense_model_revision("some/other-model") == "unpinned"
+
+
+def test_embedding_version_names_chunking_and_sparse_model():
+    identity = _identity()
+    assert stages.embedding_version(identity) == (
+        "e5-prefixes-v1+chunking-v2+Qdrant/bm25@" + "f" * 7)
