@@ -522,7 +522,8 @@ merged. Four things change for an existing installation:
    longer the default; `vault --corpus company` exits 2 before any work (the
    plan / embed / load stages write v2), its `--count-only` still counts.
    `vault --corpus company --collection company-e5b-v1` is refused too: the
-   legacy v1 collection is frozen, no run extends it any more. A
+   legacy v1 collection is frozen, no run extends it any more; so is a disk
+   source run, `cb_corpus --corpus company` (exit 2, same check). A
    `company-e5b-v2` that already exists as one unnamed vector is refused before
    any write. `central-bank-e5b-v1` is unchanged.
 3. **Three more `extra` keys are dropped from payloads by default**:

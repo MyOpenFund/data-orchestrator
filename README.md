@@ -326,7 +326,9 @@ vector) until the company route moved to the hybrid collection
 `company-e5b-v2` (see [Collections](#collections--embedding-model)). That
 collection is not written by the per-document ingestion: `vault --corpus
 company` now exits 2 before any work, naming it (`--count-only` still
-counts the selection); the plan / embed / load stages write it. Files are
+counts the selection), whatever `--collection` names (`company-e5b-v1` is
+frozen), as does `cb_corpus --corpus company`; the plan / embed / load
+stages write it. Files are
 read under `COMPANY_CORPUS_ROOT`. The payload is the vault row's
 ([Qdrant payload](#qdrant-payload)), `entity_scheme` / `entity_value` and the
 company extras (`cik`, `sec_form`, `accession`, `company`, `ticker`, ...)

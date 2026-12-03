@@ -1762,6 +1762,15 @@ def test_a_vault_ingest_run_of_the_company_corpus_is_refused_before_any_work(
     assert err.startswith("error:") and "company-e5b-v2" in err and "hybrid" in err
 
 
+def test_a_vault_ingest_run_into_the_legacy_company_v1_is_refused_too(
+        monkeypatch, tmp_path, capsys):
+    """The corpus decides the layout, whatever --collection names: v1 is frozen."""
+    monkeypatch.setenv("COMPANY_CORPUS_ROOT", str(tmp_path))
+    _forbid_any_work(monkeypatch)
+    assert cli.main(["vault", "--corpus", "company", "--collection", "company-e5b-v1"]) == 2
+    assert "company-e5b-v1" in capsys.readouterr().err
+
+
 def test_the_company_count_only_still_runs(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("COMPANY_CORPUS_ROOT", str(tmp_path))
     _fake_vault(monkeypatch, tmp_path, [])
@@ -1769,9 +1778,30 @@ def test_the_company_count_only_still_runs(monkeypatch, tmp_path, capsys):
     assert "hybrid" not in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("extra", [[], ["--no-vault"], ["--no-resume"],
+                                   ["--collection", "company-e5b-v1"]],
+                         ids=["vault", "no-vault", "no-resume", "v1"])
+def test_a_disk_source_run_of_the_company_corpus_is_refused_before_any_work(
+        monkeypatch, tmp_path, capsys, extra):
+    """The same early exit 2 as the vault source: no vault connection, no
+    ledger, no run report, no run_ingest. company-e5b-v1 is frozen too."""
+    monkeypatch.setenv("DATA_ORCHESTRATOR_EMBEDDING_MODEL", "intfloat/multilingual-e5-base")
+    monkeypatch.setenv("DATA_ORCHESTRATOR_STATE_DIR", str(tmp_path / "state"))
+    (tmp_path / "raw").mkdir()
+    (tmp_path / "manifest").mkdir()
+    (tmp_path / "manifest" / "us.jsonl").write_text("", encoding="utf-8")
+    _forbid_any_work(monkeypatch)
+    rc = cli.main(["cb_corpus", "--root", str(tmp_path), "--corpus", "company", *extra])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert err.startswith("error: cb_corpus --corpus company:") and "hybrid" in err
+    assert not (tmp_path / "state").exists()
+
+
 def test_run_ingest_gets_the_layout_of_the_corpus_route(monkeypatch, tmp_path):
-    """A disk source run under --corpus company hands the route's layout to
-    run_ingest (which refuses it); central-bank hands none."""
+    """A disk source run of central-bank hands run_ingest no layout (the
+    single-vector path); under --corpus company the run is refused before
+    run_ingest (exit 2), which would refuse the route's layout too."""
     seen = []
 
     def fake_run_ingest(items, *, collection, **kwargs):
@@ -1786,8 +1816,7 @@ def test_run_ingest_gets_the_layout_of_the_corpus_route(monkeypatch, tmp_path):
     (tmp_path / "raw").mkdir()
     (tmp_path / "manifest").mkdir()
     (tmp_path / "manifest" / "us.jsonl").write_text("", encoding="utf-8")
-    cli.main(["cb_corpus", "--no-vault"])
-    cli.main(["cb_corpus", "--no-vault", "--root", str(tmp_path), "--corpus", "company"])
-    from data_orchestrator.routing import ROUTING
-    assert seen == [("central-bank-e5b-v1", None),
-                    ("company-e5b-v2", ROUTING["company"].layout)]
+    assert cli.main(["cb_corpus", "--no-vault"]) == 0
+    assert cli.main(["cb_corpus", "--no-vault", "--root", str(tmp_path),
+                     "--corpus", "company"]) == 2
+    assert seen == [("central-bank-e5b-v1", None)]

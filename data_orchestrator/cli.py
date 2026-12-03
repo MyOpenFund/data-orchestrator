@@ -680,6 +680,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.corpus is None:
         args.corpus = IMPLIED_CORPUS.get(args.source, "central-bank")
 
+    # An ingest run (vault or disk source) into a corpus whose route has a
+    # hybrid layout is refused here, before any vault, ledger or Qdrant work:
+    # the per-document ingestion writes single-vector points (core.run_ingest
+    # refuses the layout too), so it would only fail every document. The
+    # plan / embed / load stages write that collection; --count-only counts.
+    if args.source != "probe" and not args.count_only and _route_layout(args.corpus) is not None:
+        collection = args.collection or collection_name(args.corpus)
+        print(f"error: {args.source} --corpus {args.corpus}: collection '{collection}' has a "
+              "hybrid layout (named dense and sparse vectors); the per-document "
+              "ingestion writes single-vector points and cannot fill it. It is "
+              "written by the plan / embed / load stages.", file=sys.stderr)
+        return 2
+
     if args.source == "cb_corpus":
         # Every manifest row is checked against --corpus: a value that is not
         # a corpus code is a usage error, never a refusal of every row.
@@ -745,14 +758,6 @@ def main(argv: list[str] | None = None) -> int:
         collection = args.collection or collection_name(args.corpus)
         if args.count_only:
             return _count_vault_source(args, collection)
-        if _route_layout(args.corpus) is not None:
-            # Refused before any vault or Qdrant work: the run would create
-            # or check the hybrid collection, then fail every document.
-            print(f"error: vault --corpus {args.corpus}: collection '{collection}' has a "
-                  "hybrid layout (named dense and sparse vectors); the per-document "
-                  "ingestion writes single-vector points and cannot fill it. It is "
-                  "written by the plan / embed / load stages.", file=sys.stderr)
-            return 2
         return _run_vault_source(args, collection)
 
     if args.source == "probe":
