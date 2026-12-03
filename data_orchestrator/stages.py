@@ -706,16 +706,21 @@ def _skip_predicate(skip: Sequence[str]) -> Callable[[Section], bool]:
     return lambda section: section.kind == "exhibit" and is_skipped_section(section.name, skip)
 
 
-def _matching_spool(path: Path, expected: Mapping):
-    """The points of the spool at ``path`` when it reads and its meta has ``expected``'s
-    values, else ``None``."""
+def _matching_spool(path: Path, expected: Mapping, sha256: str | None = None):
+    """The points of the spool at ``path`` when it reads, its meta has ``expected``'s values
+    and, given a ``sha256`` (the work item's: the Markdown's), its points carry that
+    ``sha256``; else ``None``. A spool with no point carries no payload to compare: with a
+    ``sha256`` it does not match (rewriting it is cheap: nothing to encode)."""
     try:
         points, meta = read_spool(path)
     except SpoolError:
         return None
-    if all(meta.get(key) == value for key, value in expected.items()):
-        return points
-    return None
+    if not all(meta.get(key) == value for key, value in expected.items()):
+        return None
+    if sha256 is not None and (not points.payloads
+                               or any(p.get("sha256") != sha256 for p in points.payloads)):
+        return None
+    return points
 
 
 def embed_work(
@@ -746,7 +751,9 @@ def embed_work(
     ``CollectionLayout()``). Per filing:
 
     - a spool that reads cleanly with the same identity (doc_id, model, revision, chunking,
-      sparse parameters) is kept (``docs_skipped``), with no encoder call;
+      sparse parameters) and, when the item has one, the same ``sha256`` on its points (the
+      Markdown's: a filing converted again is embedded again) is kept (``docs_skipped``), with
+      no encoder call;
     - an unreadable or stale spool is written again (``spools_rewritten``);
     - a ``CoverageError`` counts in ``docs_refused_coverage`` (named in ``refused_coverage``),
       writes no spool and removes a stale one;
@@ -783,7 +790,8 @@ def embed_work(
             progress(item, "error")
             continue
         existed = path.exists()
-        kept = _matching_spool(path, {**identity, "doc_id": item.doc_id}) if existed else None
+        kept = (_matching_spool(path, {**identity, "doc_id": item.doc_id},
+                                item.payload.get("sha256")) if existed else None)
         if kept is not None:
             stats.measure_bm25(kept, identity["sparse_parameters"])
             stats.docs_skipped += 1

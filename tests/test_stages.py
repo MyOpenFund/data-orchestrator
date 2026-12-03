@@ -551,6 +551,32 @@ def test_embed_resumes_and_rewrites_bad_spool(corpus_root, spool_dir):
                                   or "Item" in c for c in embedder.calls)
 
 
+def test_embed_re_embeds_a_filing_converted_again(corpus_root, spool_dir):
+    """The spool is kept only for the same Markdown: a filing re-converted between two runs
+    (a ``refetch``: another ``sha256`` in the work list) is embedded again."""
+    old_sha, new_sha = "1" * 64, "2" * 64
+    _embed([_item(corpus_root, "d1", sha256=old_sha)], corpus_root, spool_dir)
+    same = _embed([_item(corpus_root, "d1", sha256=old_sha)], corpus_root, spool_dir)
+    assert (same.docs_skipped, same.spools_rewritten) == (1, 0)
+    embedder = _fake()
+    changed = _embed([_item(corpus_root, "d1", sha256=new_sha)], corpus_root, spool_dir,
+                     embedder=embedder)
+    assert (changed.docs_skipped, changed.docs_done, changed.spools_rewritten) == (0, 1, 1)
+    assert embedder.calls
+    points, _ = read_spool(stages.spool_path(spool_dir, "d1"))
+    assert {p["sha256"] for p in points.payloads} == {new_sha}
+
+
+def test_embed_rewrites_an_empty_spool_it_cannot_check(corpus_root, spool_dir):
+    """A spool with no chunk carries no payload to compare: it is written again (cheap: no
+    chunk means nothing to encode)."""
+    parts = [("EX-31.1", "exhibit", EX31)]          # skipped: no chunk
+    _embed([_item(corpus_root, "d1", parts=parts, sha256="1" * 64)], corpus_root, spool_dir)
+    again = _embed([_item(corpus_root, "d1", parts=parts, sha256="1" * 64)], corpus_root,
+                   spool_dir)
+    assert (again.docs_skipped, again.docs_empty, again.spools_rewritten) == (0, 1, 1)
+
+
 def test_embed_rewrites_a_spool_of_other_sparse_parameters(corpus_root, spool_dir):
     items = [_item(corpus_root, "d1")]
     _embed(items, corpus_root, spool_dir, sparse=FakeSparse(avg_len=256.0))
