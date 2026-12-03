@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import types
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,17 @@ import pytest
 from tests.conftest import DOTENV_KEYS
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+# The onnxruntime that qdrant-client loads through fastembed (the engine's onnx extra) logs a
+# device-discovery warning on stderr when it is imported on a host without a GPU (GitHub runners):
+# noise of the runtime, not of the orchestrator, so the assertions on stderr skip it.
+ORT_NOISE = "[W:onnxruntime:"
+
+
+def _stderr(out):
+    """``out.stderr`` without the onnxruntime warning lines."""
+    return "".join(line for line in out.stderr.splitlines(keepends=True) if ORT_NOISE not in line)
 
 
 def _run(cwd, code, *, path=ROOT, extra_env=None):
@@ -243,10 +255,18 @@ def test_a_relative_explicit_dotenv_is_printed_absolute(tmp_path):
     assert out.stdout.splitlines()[1] == f"Config: .env = {explicit.resolve()}"
 
 
+def test_stderr_helper_drops_only_the_onnxruntime_warning():
+    out = types.SimpleNamespace(
+        stderr="\x1b[0;93m2026-12-03 [W:onnxruntime:Default, device_discovery.cc:95 GetPciBusId] x\x1b[m\n"
+        "error: DATA_ORCHESTRATOR_DOTENV=/x: no such file\n"
+    )
+    assert _stderr(out) == "error: DATA_ORCHESTRATOR_DOTENV=/x: no such file\n"
+
+
 def test_an_explicit_dotenv_that_does_not_exist_exits_2_before_any_work(tmp_path):
     (tmp_path / ".env").write_text("QDRANT_PORT=6433\n", encoding="utf-8")
     out = _run(tmp_path, _cb_count_code(_minimal_cb_corpus(tmp_path)),
                extra_env={"DATA_ORCHESTRATOR_DOTENV": str(tmp_path / "missing.env")})
     assert out.returncode == 2
-    assert out.stderr.startswith("error:") and "DATA_ORCHESTRATOR_DOTENV" in out.stderr
+    assert _stderr(out).startswith("error:") and "DATA_ORCHESTRATOR_DOTENV" in _stderr(out)
     assert "Config:" not in out.stdout and "Qdrant:" not in out.stdout
