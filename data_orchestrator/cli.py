@@ -11,6 +11,11 @@ drives the rag-engine library (a dependency, see ``README.md``)::
     data-orchestrator sync-metadata --collection central-bank-e5b-v1           # dry run
     data-orchestrator sync-metadata --collection central-bank-e5b-v1 --write
 
+    data-orchestrator plan --corpus company --doctypes A1 --years 2016-2025 --out work.jsonl
+    data-orchestrator embed --work work.jsonl --spool spool/
+    data-orchestrator load --work work.jsonl --spool spool/ [--keep-spool]
+    data-orchestrator vault --corpus company --pipeline --years 2016-2025
+
 (equivalently ``python -m data_orchestrator.cli <source> ...``)
 
 The default collection is routed per corpus by
@@ -19,8 +24,11 @@ The default collection is routed per corpus by
 central-bank``, ``company-e5b-v1`` for ``vault --corpus company`` — for every
 source, never a hard-coded legacy name. The ``cb_corpus`` disk source implies
 the ``central-bank`` corpus, which is also the default of the other commands;
-an explicit ``--corpus`` always wins. Company documents come from the vault
-(``vault --corpus company``): the company corpus has no disk source.
+an explicit ``--corpus`` always wins. Company documents come from the vault:
+the company corpus has no disk source, and its collection (``company-e5b-v2``,
+hybrid) is written by the ``plan`` / ``embed`` / ``load`` stages
+(``data_orchestrator.stages``), or by the three on one host with
+``vault --corpus company --pipeline``.
 
 The vault (``rag_ingestions``) is the *default* resume mechanism: a re-run
 skips documents already recorded there. Pass ``--no-vault`` to fall back to a
@@ -77,8 +85,10 @@ def state_dir() -> Path:
 
 # Selectable sources (and the two vault maintenance commands, probe and
 # sync-metadata, which take the same first positional argument).
-SOURCES = ("cb_corpus", "vault", "probe", "sync-metadata")
+SOURCES = ("cb_corpus", "vault", "probe", "sync-metadata", "plan", "embed", "load")
 SYNC_METADATA = "sync-metadata"
+# The stages of a corpus with a hybrid collection (data_orchestrator.stages).
+STAGES = ("plan", "embed", "load")
 # The disk source of the company corpus, removed with the documents contract:
 # named in a clear refusal rather than argparse's list of choices.
 REMOVED_COMPANY_SOURCE = "company"
@@ -106,6 +116,9 @@ COUNT_KEYS = {
 # (``vault --corpus company``).
 IMPLIED_CORPUS = {
     "cb_corpus": "central-bank",
+    "plan": "company",
+    "embed": "company",
+    "load": "company",
 }
 
 
@@ -555,6 +568,21 @@ def main(argv: list[str] | None = None) -> int:
                         help="just count matching documents, do not ingest")
     parser.add_argument("--progress-every", type=int, default=25,
                         help="print progress every N documents (default: 25)")
+    stage = parser.add_argument_group(
+        "stages", "plan / embed / load of a corpus with a hybrid collection (company), and "
+        "vault --corpus company --pipeline (README, 'Company filings: plan, embed, load')")
+    stage.add_argument("--out", help="plan: the work list to write (JSON Lines); --pipeline: "
+                                     "where to write it (default: <state dir>/work/)")
+    stage.add_argument("--work", help="embed, load: the work list written by plan")
+    stage.add_argument("--spool", help="embed, load: the spool directory (one file per filing); "
+                                       "--pipeline: default <state dir>/spool/<collection>")
+    stage.add_argument("--keep-spool", action="store_true",
+                       help="load, --pipeline: keep each spool once loaded (default: deleted; "
+                            "DATA_ORCHESTRATOR_KEEP_SPOOL)")
+    stage.add_argument("--years", help="plan, --pipeline: filing years, YYYY-YYYY or YYYY "
+                                       "(the same as --year-min/--year-max)")
+    stage.add_argument("--pipeline", action="store_true",
+                       help="vault --corpus company: plan, embed and load on this host")
     sync = parser.add_argument_group(
         "sync-metadata", "correct the date metadata of ingested documents in Qdrant "
         "from the vault (dry run unless --write; README, 'Correcting dates in Qdrant')")
@@ -625,6 +653,10 @@ def main(argv: list[str] | None = None) -> int:
         # DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES: a typo would skip nothing,
         # silently; refused here like the other settings.
         skipped_exhibit_types()
+        # The settings of the company stages (coverage gate, keep spool).
+        from . import stages as _stages
+
+        args.stage_settings = _stages.stage_settings()
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -637,6 +669,11 @@ def main(argv: list[str] | None = None) -> int:
     ) if given]
     if args.source != SYNC_METADATA and sync_flags:
         print(f"error: {', '.join(sync_flags)} only apply to sync-metadata", file=sys.stderr)
+        return 2
+
+    stage_error = _stage_flag_error(args)
+    if stage_error is not None:
+        print(f"error: {stage_error}", file=sys.stderr)
         return 2
 
     if args.source == SYNC_METADATA:
@@ -685,13 +722,19 @@ def main(argv: list[str] | None = None) -> int:
     # the per-document ingestion writes single-vector points (core.run_ingest
     # refuses the layout too), so it would only fail every document. The
     # plan / embed / load stages write that collection; --count-only counts.
-    if args.source != "probe" and not args.count_only and _route_layout(args.corpus) is not None:
+    stage_run = args.source in STAGES or args.pipeline
+    if args.source != "probe" and not args.count_only and not stage_run \
+            and _route_layout(args.corpus) is not None:
         collection = args.collection or collection_name(args.corpus)
         print(f"error: {args.source} --corpus {args.corpus}: collection '{collection}' has a "
               "hybrid layout (named dense and sparse vectors); the per-document "
               "ingestion writes single-vector points and cannot fill it. It is "
-              "written by the plan / embed / load stages.", file=sys.stderr)
+              "written by the stages: data-orchestrator plan, then embed, then load "
+              f"(or all three on this host: data-orchestrator vault --corpus {args.corpus} "
+              "--pipeline).", file=sys.stderr)
         return 2
+    if stage_run:
+        return _run_stage_command(args)
 
     if args.source == "cb_corpus":
         # Every manifest row is checked against --corpus: a value that is not
@@ -1258,6 +1301,550 @@ def _count_vault_source(args, collection: str) -> int:
     print(f"Unsupported (not offered to the engine): {sum(unsupported.values())}")
     print("  by source_code:", dict(sorted(unsupported.items(), key=lambda kv: -kv[1])))
     return 0
+
+
+# ---------------------------------------------------------------------------
+# The company stages: plan, embed, load, and vault --corpus company --pipeline
+# (data_orchestrator.stages).
+# ---------------------------------------------------------------------------
+def _stage_flag_error(args) -> str | None:
+    """The usage error of a stage flag given where it does not apply, else ``None``."""
+    pipeline = args.source == "vault" and args.pipeline
+    if args.pipeline and args.source != "vault":
+        return "--pipeline only applies to the vault source (vault --corpus company --pipeline)"
+    allowed = {
+        "plan": {"--out", "--years"},
+        "embed": {"--work", "--spool"},
+        "load": {"--work", "--spool", "--keep-spool"},
+    }.get(args.source, {"--out", "--spool", "--keep-spool", "--years"} if pipeline else set())
+    given = [flag for flag, value in (
+        ("--out", args.out is not None), ("--work", args.work is not None),
+        ("--spool", args.spool is not None), ("--keep-spool", args.keep_spool),
+        ("--years", args.years is not None),
+    ) if value and flag not in allowed]
+    if given:
+        where = (f"{args.source}" if args.source in STAGES
+                 else "vault --pipeline" if pipeline else args.source)
+        return f"{', '.join(given)} not supported by {where}"
+    if args.source not in STAGES and not pipeline:
+        return None
+    unsupported = [flag for flag, value in (
+        ("--count-only", args.count_only), ("--no-vault", args.no_vault),
+        ("--no-resume", args.no_resume), ("--ledger", args.ledger is not None),
+        ("--banks", args.banks is not None), ("--groups", args.groups is not None),
+    ) if value]
+    if unsupported:
+        return (f"{', '.join(unsupported)} not supported by the stages (they read and write "
+                "the vault's rag_ingestions; the resume is the anti-join of plan and the "
+                "ledger check of load)")
+    # What a stage would otherwise ignore silently: the selection is plan's alone, the
+    # corpus root embed's alone (the pipeline reads it from the environment), and embed
+    # writes no collection.
+    selecting = args.source == "plan" or pipeline
+    ignored = [flag for flag, value, applies in (
+        ("--source-codes", args.source_codes is not None, False),
+        ("--languages", args.languages is not None, False),
+        ("--limit", args.limit is not None, selecting),
+        ("--doctypes", args.doctypes is not None, selecting),
+        ("--year-min", args.year_min is not None, selecting),
+        ("--year-max", args.year_max is not None, selecting),
+        ("--root", args.root is not None, args.source == "embed"),
+        ("--collection", args.collection is not None, args.source != "embed"),
+    ) if value and not applies]
+    if ignored:
+        where = "vault --pipeline" if pipeline else args.source
+        return f"{', '.join(ignored)} not supported by {where}"
+    if args.source == "plan" and args.out is None:
+        return "plan needs --out FILE (the work list to write)"
+    if args.source in ("embed", "load"):
+        for flag, value in (("--work", args.work), ("--spool", args.spool)):
+            if value is None:
+                return f"{args.source} needs {flag}"
+    if args.years is not None:
+        if args.year_min is not None or args.year_max is not None:
+            return "--years and --year-min/--year-max are the same filter: give one"
+        try:
+            args.year_min, args.year_max = _parse_years(args.years)
+        except ValueError as exc:
+            return str(exc)
+    return None
+
+
+def _parse_years(text: str) -> tuple[int, int]:
+    """``YYYY-YYYY`` (inclusive, the first not after the second) or ``YYYY``."""
+    parts = text.strip().split("-")
+    if len(parts) in (1, 2) and all(p.strip().isascii() and p.strip().isdigit()
+                                    and len(p.strip()) == 4 for p in parts):
+        first, last = int(parts[0]), int(parts[-1])
+        if first <= last:
+            return first, last
+    raise ValueError(f"--years {text!r} is not YYYY-YYYY (first <= last) or YYYY")
+
+
+def _stage_route(args):
+    """The route of ``args.corpus`` when it has a hybrid layout; prints the error and returns
+    ``None`` otherwise."""
+    route = ROUTING.get(args.corpus)
+    if route is None:
+        print(f"error: unknown corpus '{args.corpus}' (known: {', '.join(sorted(ROUTING))})",
+              file=sys.stderr)
+        return None
+    if route.layout is None:
+        command = "vault --pipeline" if args.source == "vault" else args.source
+        print(f"error: {command} --corpus {args.corpus}: its collection has no hybrid layout; "
+              "the stages write the corpora whose route has one (company)", file=sys.stderr)
+        return None
+    return route
+
+
+def _run_stage_command(args) -> int:
+    route = _stage_route(args)
+    if route is None:
+        return 2
+    collection = args.collection or collection_name(args.corpus)
+    if args.source == "plan" or args.pipeline:
+        doc_types = _csv(args.doctypes) or list(route.section_doc_types)
+        foreign = [t for t in doc_types if t not in route.section_doc_types]
+        if foreign:
+            print(f"error: --doctypes {', '.join(foreign)}: the stages of corpus "
+                  f"'{args.corpus}' take {', '.join(route.section_doc_types)} (documents cut "
+                  "by section)", file=sys.stderr)
+            return 2
+        args.stage_doc_types = doc_types
+    if args.pipeline:  # embed reads the Markdown: the root is checked before any work
+        err = _validate_corpus_root(args.corpus)
+        if err is not None:
+            return err
+    if args.source == "plan":
+        return _run_plan(args, collection)
+    if args.source == "embed":
+        return _run_embed(args, route)
+    if args.source == "load":
+        return _run_load(args, route, collection)
+    return _run_pipeline(args, route, collection)
+
+
+def _embed_tools(settings):
+    """The dense embedder (torch), the BM25 encoder (fastembed, pinned files) and the e5
+    tokenizer (pinned ``tokenizer.json``) of an embed run, from the engine settings."""
+    from rag_engine.chunking import load_tokenizer
+    from rag_engine.sparse import FastembedBm25
+
+    from . import core as core_mod
+    from . import stages
+
+    embedder = core_mod.build_embedder(settings)
+    try:
+        sparse = FastembedBm25.from_settings(settings)
+        tokenizer = load_tokenizer(stages.model_cache_dir(settings), settings.model_name)
+    except BaseException:
+        embedder.release()
+        raise
+    return embedder, sparse, tokenizer
+
+
+def _stage_store(settings):
+    from . import core as core_mod
+
+    return core_mod.build_store(settings)
+
+
+def _read_work_for(args) -> list | int:
+    """The work list of ``--work``, every item of ``args.corpus``; an exit code on error."""
+    from . import stages
+
+    try:
+        items = stages.read_work(Path(args.work).expanduser())
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    foreign = sorted({str(i.payload.get("corpus")) for i in items} - {args.corpus})
+    if foreign:
+        print(f"error: the work list {args.work} holds filings of corpus {', '.join(foreign)}, "
+              f"not '{args.corpus}' (--corpus)", file=sys.stderr)
+        return 2
+    return items
+
+
+def _stage_progress(command: str, every: int):
+    def on_progress(stats, item, status: str) -> None:
+        if status == "error":
+            print(f"    ! error  {item.doc_id} — {stats.errors[-1][1]}", file=sys.stderr)
+        elif status == "refused-coverage":
+            print(f"    ! coverage  {item.doc_id} — {stats.refused_coverage[-1][1]}",
+                  file=sys.stderr)
+        if stats.docs_seen % every == 0:
+            print(f"  {command}: seen={stats.docs_seen} done={stats.docs_done} "
+                  f"skip={stats.docs_skipped} empty={stats.docs_empty} "
+                  f"refused_coverage={stats.docs_refused_coverage} "
+                  f"err={stats.docs_failed} chunks={stats.chunks}", flush=True)
+    return on_progress
+
+
+def _print_stage_summary(command: str, stats, elapsed: float | None = None) -> None:
+    print("─" * 60)
+    print(f"{command}: done.")
+    print(f"  filings seen     : {stats.docs_seen}")
+    print(f"  {'spooled' if command == 'embed' else 'loaded'}          : {stats.docs_done}")
+    print(f"  skipped          : {stats.docs_skipped}")
+    print(f"  empty            : {stats.docs_empty}")
+    if command == "embed":
+        print(f"  refused coverage : {stats.docs_refused_coverage}")
+        print(f"  spools rewritten : {stats.spools_rewritten}")
+    if command == "load":
+        print(f"  no spool         : {stats.docs_no_spool}")
+    print(f"  errors           : {stats.docs_failed}")
+    print(f"  chunks           : {stats.chunks}")
+    print(f"  coverage lines   : {stats.coverage_lines} checked, {stats.coverage_missing} missing")
+    if elapsed is not None:
+        print(f"  time             : {elapsed:.1f}s")
+    shown = 10
+    if stats.errors:
+        print("  first errors:")
+        for doc_id, message in stats.errors[:shown]:
+            print(f"    - {doc_id}: {message}")
+    if stats.refused_coverage:
+        names = ", ".join(doc_id for doc_id, _ in stats.refused_coverage[:shown])
+        print(f"warning: {len(stats.refused_coverage)} filing(s) refused by the coverage gate, "
+              f"no spool written ({names}{', …' if len(stats.refused_coverage) > shown else ''})",
+              file=sys.stderr)
+        for doc_id, message in stats.refused_coverage[:shown]:
+            print(f"    - {doc_id}: {message}", file=sys.stderr)
+
+
+def _stage_report(command: str, stats, started_at: str, *, corpus: str, ratio: float,
+                  collection: str | None = None, refused_plan: list | None = None) -> dict:
+    """The run report of a stage (the shape of :func:`_build_report`, issue #20).
+
+    ``totals.docs_failed`` is the stage's own failures; the filings the coverage gate refused
+    (``docs_refused_coverage``) and the rows plan could not plan (``docs_refused_plan``) are
+    counted apart and named, and count as failures for the outcome (``policy.run_outcome``),
+    as the documents skipped for a refused ``local_path`` do: a run that refuses everything
+    is never ``ok``."""
+    refused_plan = refused_plan or []
+    totals = {
+        "docs_seen": stats.docs_seen,
+        "docs_new": stats.docs_done,
+        "docs_failed": stats.docs_failed,
+        "docs_empty": stats.docs_empty,
+        "docs_skipped": stats.docs_skipped,
+        "docs_refused_coverage": stats.docs_refused_coverage,
+        "chunks_written": stats.chunks,
+        "coverage_lines": stats.coverage_lines,
+        "coverage_missing": stats.coverage_missing,
+    }
+    if command == "embed":
+        totals["spools_rewritten"] = stats.spools_rewritten
+    if command == "load":
+        totals["docs_no_spool"] = stats.docs_no_spool
+    if command == "plan":
+        totals["docs_refused_plan"] = len(refused_plan)
+    sources = [{"source_code": code, **counts} for code, counts in sorted(stats.by_source.items())]
+    outcome, exit_code = policy.run_outcome(
+        docs_ingested=stats.docs_done, docs_empty=stats.docs_empty,
+        docs_failed=stats.docs_failed + stats.docs_refused_coverage + len(refused_plan),
+        ratio=ratio)
+    report = {
+        "run_id": str(uuid.uuid4()),
+        "tool": "data-orchestrator",
+        "command": command,
+        "corpus": corpus,
+        "started_at": started_at,
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+        "outcome": outcome,
+        "exit_code": exit_code,
+        "totals": totals,
+        "sources": sources,
+    }
+    if collection is not None:
+        report["collection"] = collection
+    limit = policy.report_doc_ids()
+    if stats.errors:
+        report["failed_doc_ids"] = [doc_id for doc_id, _ in stats.errors[:limit]]
+    if stats.refused_coverage:
+        report["refused_coverage_doc_ids"] = [d for d, _ in stats.refused_coverage[:limit]]
+    if refused_plan:
+        report["docs_refused_plan"] = len(refused_plan)
+        report["refused_plan_doc_ids"] = [doc_id for doc_id, _ in refused_plan[:limit]]
+    return report
+
+
+def _stage_fatal_report(command: str, started_at: str, exc: Exception, *, corpus: str,
+                        stats=None, collection: str | None = None) -> dict:
+    from .stages import StageStats
+
+    rep = _stage_report(command, stats if stats is not None else StageStats(), started_at,
+                        corpus=corpus, ratio=policy.DEFAULT_DEGRADED_FAILURE_RATIO,
+                        collection=collection)
+    rep["outcome"] = "failed"
+    rep["exit_code"] = 1
+    rep["fatal"] = f"{type(exc).__name__}: {exc}"[:FATAL_MAX_CHARS]
+    return rep
+
+
+def _write_vault_report(vault_mod, conn, rep: dict) -> None:
+    try:
+        vault_mod.insert_run_report(conn, rep)
+    except Exception as exc:  # noqa: BLE001 — report write never masks the run's own outcome
+        print(f"warning: failed to write run report to vault: {exc}", file=sys.stderr)
+
+
+def _warn_refused_plan(refused: list) -> None:
+    if not refused:
+        return
+    shown = 10
+    print(f"warning: {len(refused)} filing(s) left out of the work list:", file=sys.stderr)
+    for doc_id, reason in refused[:shown]:
+        print(f"    - {doc_id}: {reason}", file=sys.stderr)
+    if len(refused) > shown:
+        print("    - …", file=sys.stderr)
+
+
+def _plan_stats(work: list, refused: list):
+    from .stages import StageStats
+
+    stats = StageStats(docs_seen=len(work) + len(refused), docs_done=len(work))
+    for item in work:
+        stats.bump(item.payload, new=1)
+    return stats
+
+
+def _run_plan(args, collection: str) -> int:
+    from . import stages
+    from . import vault as vault_mod
+
+    started_at = datetime.now(timezone.utc).isoformat()
+    out = Path(args.out).expanduser()
+    conn = None
+    try:
+        conn = vault_mod.connect()
+        vault_mod.require_contract_schema(conn)
+        refused: list = []
+        work = stages.plan_work(conn, corpus=args.corpus, collection=collection,
+                                doc_types=args.stage_doc_types, year_min=args.year_min,
+                                year_max=args.year_max, limit=args.limit, refused=refused)
+        stages.write_work(out, work)
+        print(f"plan: {len(work)} filing(s) of corpus '{args.corpus}' not in '{collection}' "
+              f"→ {out}")
+        _warn_refused_plan(refused)
+        rep = _stage_report("plan", _plan_stats(work, refused), started_at, corpus=args.corpus,
+                            ratio=args.degraded_ratio, collection=collection,
+                            refused_plan=refused)
+        _write_vault_report(vault_mod, conn, rep)
+        return rep["exit_code"]
+    except Exception as exc:  # noqa: BLE001 — fatal: best-effort report, honest exit code
+        rep = _stage_fatal_report("plan", started_at, exc, corpus=args.corpus,
+                                  collection=collection)
+        if conn is not None:
+            _insert_fatal_report(vault_mod, conn, rep)
+        print(f"error: fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _corpus_root_for(args) -> Path | int:
+    from .routing import corpus_root
+
+    if args.root:
+        root = Path(args.root).expanduser()
+        if not root.is_dir():
+            print(f"error: --root {args.root} does not exist or is not a directory",
+                  file=sys.stderr)
+            return 1
+        return root
+    err = _validate_corpus_root(args.corpus)
+    if err is not None:
+        return err
+    return corpus_root(args.corpus)
+
+
+def _run_embed(args, route) -> int:
+    """embed: no vault, no Qdrant; the report goes to the state dir's runs.jsonl."""
+    from . import stages
+
+    items = _read_work_for(args)
+    if isinstance(items, int):
+        return items
+    root = _corpus_root_for(args)
+    if isinstance(root, int):
+        return root
+    started_at = datetime.now(timezone.utc).isoformat()
+    settings = args.engine_settings
+    knobs = args.stage_settings
+    embedder = None
+    stats = None
+    t0 = time.time()
+    try:
+        embedder, sparse, tokenizer = _embed_tools(settings)
+        print(f"→ embed: {len(items)} filing(s) from {root} into {args.spool} "
+              f"(chunking v2, BM25 avg_len {sparse.parameters['avg_len']}, coverage "
+              f"max_missing_lines={knobs.max_missing_lines})")
+        stats = stages.embed_work(
+            items, corpus_root=root, spool_dir=Path(args.spool).expanduser(),
+            embedder=embedder, sparse=sparse, options=stages.production_chunking(),
+            tokenizer=tokenizer, skip=knobs.skipped_exhibit_types,
+            max_missing_lines=knobs.max_missing_lines,
+            check_digit_lines=knobs.check_digit_lines, layout=route.layout,
+            on_progress=_stage_progress("embed", args.progress_every))
+        _print_stage_summary("embed", stats, time.time() - t0)
+        rep = _stage_report("embed", stats, started_at, corpus=args.corpus,
+                            ratio=args.degraded_ratio)
+    except Exception as exc:  # noqa: BLE001 — fatal: best-effort report, honest exit code
+        rep = _stage_fatal_report("embed", started_at, exc, corpus=args.corpus, stats=stats)
+        print(f"error: fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
+    finally:
+        if embedder is not None:
+            embedder.release()
+    try:
+        _append_report_jsonl(rep)
+    except Exception as exc:  # noqa: BLE001 — report write never masks the run's own outcome
+        print(f"warning: failed to append run report: {exc}", file=sys.stderr)
+    return rep["exit_code"]
+
+
+def _load_ledger(vault_mod, conn, args, collection: str, identity):
+    from . import stages
+    from .routing import embedding_model_name
+
+    return vault_mod.VaultLedger(conn, collection=collection, corpus=args.corpus,
+                                 embedding_model=embedding_model_name(),
+                                 embedding_version=stages.embedding_version(identity))
+
+
+def _run_load(args, route, collection: str) -> int:
+    from . import stages
+    from . import vault as vault_mod
+
+    items = _read_work_for(args)
+    if isinstance(items, int):
+        return items
+    started_at = datetime.now(timezone.utc).isoformat()
+    settings = args.engine_settings
+    identity = stages.settings_identity(settings)
+    keep = args.keep_spool or args.stage_settings.keep_spool
+    conn = None
+    t0 = time.time()
+    try:
+        conn = vault_mod.connect()
+        vault_mod.lock_collection(conn, collection, exclusive=False, holder="load")
+        vault_mod.require_contract_schema(conn)
+        ledger = _load_ledger(vault_mod, conn, args, collection, identity)
+        print(f"Resume ledger (vault): rag_ingestions/{collection} "
+              f"({len(ledger)} docs already done)")
+        store = _stage_store(settings)
+        _print_qdrant_target(getattr(store, "host", None), getattr(store, "port", None))
+        print(f"→ load: {len(items)} filing(s) from {args.spool} into '{collection}' "
+              f"(keep spool: {'yes' if keep else 'no'})")
+        stats = stages.load_work(
+            items, spool_dir=Path(args.spool).expanduser(), store=store,
+            collection=collection, layout=route.layout, ledger=ledger, identity=identity,
+            dim=settings.model_dim, keep_spool=keep,
+            guard=_lock_guard(vault_mod, conn, collection, "load"),
+            on_progress=_stage_progress("load", args.progress_every))
+        _print_stage_summary("load", stats, time.time() - t0)
+        rep = _stage_report("load", stats, started_at, corpus=args.corpus,
+                            ratio=args.degraded_ratio, collection=collection)
+        _write_vault_report(vault_mod, conn, rep)
+        return rep["exit_code"]
+    except Exception as exc:  # noqa: BLE001 — fatal: best-effort report, honest exit code
+        rep = _stage_fatal_report("load", started_at, exc, corpus=args.corpus,
+                                  stats=stages.interrupted_stage_stats(exc),
+                                  collection=collection)
+        if conn is not None:
+            _insert_fatal_report(vault_mod, conn, rep)
+        print(f"error: fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _run_pipeline(args, route, collection: str) -> int:
+    """vault --corpus company --pipeline: plan, embed and load on this host, one vault
+    session (the shared collection lock held throughout), one report per stage."""
+    from . import stages
+    from . import vault as vault_mod
+    from .routing import corpus_root
+
+    started_at = datetime.now(timezone.utc).isoformat()
+    settings = args.engine_settings
+    knobs = args.stage_settings
+    identity = stages.settings_identity(settings)
+    keep = args.keep_spool or knobs.keep_spool
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    work_path = (Path(args.out).expanduser() if args.out
+                 else state_dir() / "work" / f"{collection}-{stamp}.jsonl")
+    spool_dir = (Path(args.spool).expanduser() if args.spool
+                 else state_dir() / "spool" / collection)
+    conn = None
+    embedder = None
+    reports: list = []
+    stage_started = {"plan": started_at}
+    current = {"stage": "plan"}
+
+    def on_stage(name, value):
+        nxt = {"plan": "embed", "embed": "load", "load": None}[name]
+        if name == "plan":
+            print(f"plan: {len(value)} filing(s) → {work_path}")
+            _warn_refused_plan(refused_holder["refused"])
+            stats = _plan_stats(value, refused_holder["refused"])
+            rep = _stage_report("plan", stats, stage_started["plan"], corpus=args.corpus,
+                                ratio=args.degraded_ratio, collection=collection,
+                                refused_plan=refused_holder["refused"])
+        else:
+            _print_stage_summary(name, value)
+            rep = _stage_report(name, value, stage_started[name], corpus=args.corpus,
+                                ratio=args.degraded_ratio,
+                                collection=collection if name == "load" else None)
+        reports.append(rep)
+        _write_vault_report(vault_mod, conn, rep)
+        if nxt:
+            stage_started[nxt] = datetime.now(timezone.utc).isoformat()
+            current["stage"] = nxt
+
+    refused_holder = {"refused": []}
+    try:
+        conn = vault_mod.connect()
+        vault_mod.lock_collection(conn, collection, exclusive=False, holder="vault pipeline")
+        vault_mod.require_contract_schema(conn)
+        ledger = _load_ledger(vault_mod, conn, args, collection, identity)
+        store = _stage_store(settings)
+        _print_qdrant_target(getattr(store, "host", None), getattr(store, "port", None))
+        stages.check_identity(store, collection, identity)  # before the model is loaded
+        embedder, sparse, tokenizer = _embed_tools(settings)
+        print(f"→ pipeline: corpus '{args.corpus}' into '{collection}' (work {work_path}, "
+              f"spool {spool_dir}, keep spool: {'yes' if keep else 'no'})")
+        stages.run_pipeline(
+            conn, corpus=args.corpus, collection=collection,
+            doc_types=args.stage_doc_types, year_min=args.year_min,
+            year_max=args.year_max, limit=args.limit, work_path=work_path,
+            spool_dir=spool_dir, corpus_root=corpus_root(args.corpus),
+            embedder=embedder, sparse=sparse, options=stages.production_chunking(),
+            tokenizer=tokenizer, skip=knobs.skipped_exhibit_types, store=store,
+            layout=route.layout, ledger=ledger, identity=identity,
+            dim=settings.model_dim, max_missing_lines=knobs.max_missing_lines,
+            check_digit_lines=knobs.check_digit_lines, keep_spool=keep,
+            guard=_lock_guard(vault_mod, conn, collection, "vault pipeline"),
+            refused=refused_holder["refused"], on_stage=on_stage,
+            on_progress=_stage_progress("pipeline", args.progress_every))
+        return max(rep["exit_code"] for rep in reports)
+    except Exception as exc:  # noqa: BLE001 — fatal: best-effort report, honest exit code
+        stage = current["stage"]
+        rep = _stage_fatal_report(stage, stage_started.get(stage, started_at), exc,
+                                  corpus=args.corpus,
+                                  stats=stages.interrupted_stage_stats(exc),
+                                  collection=collection)
+        if conn is not None:
+            _insert_fatal_report(vault_mod, conn, rep)
+        print(f"error: fatal ({stage}): {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if embedder is not None:
+            embedder.release()
+        if conn is not None:
+            conn.close()
 
 
 if __name__ == "__main__":

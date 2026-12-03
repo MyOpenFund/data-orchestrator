@@ -1693,7 +1693,8 @@ def test_the_removed_company_source_is_not_offered_in_the_help(capsys):
     with pytest.raises(SystemExit):
         cli.main(["--help"])
     usage = capsys.readouterr().out
-    assert "{cb_corpus,vault,probe,sync-metadata}" in usage and "company," not in usage
+    assert ("{cb_corpus,vault,probe,sync-metadata,plan,embed,load}" in usage
+            and "company," not in usage)
 
 
 def test_the_include_links_help_names_what_it_compares_and_removes(monkeypatch, capsys):

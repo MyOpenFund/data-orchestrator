@@ -42,9 +42,10 @@ import dataclasses
 import json
 import os
 import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+from typing import Any
 
 from rag_engine.chunking import ChunkingOptions
 from rag_engine.config import Settings
@@ -56,7 +57,11 @@ from rag_engine.store import CollectionLayout, QdrantAuthError
 from .core import FatalRunError, prepare_collection, source_label
 from .payload import row_to_payload
 from .routing import (
-    EMBEDDING_VERSION, BadLocalPath, check_local_path, is_skipped_section, join_local_path,
+    EMBEDDING_VERSION,
+    BadLocalPath,
+    check_local_path,
+    is_skipped_section,
+    join_local_path,
     skipped_exhibit_types,
 )
 
@@ -160,18 +165,18 @@ class CollectionIdentity:
     model: str
     model_revision: str
     chunking: str
-    sparse_parameters: Optional[dict]
+    sparse_parameters: dict | None
 
     def as_dict(self) -> dict:
         return {"model": self.model, "model_revision": self.model_revision,
                 "chunking": self.chunking, "sparse_parameters": self.sparse_parameters}
 
     @classmethod
-    def from_dict(cls, data: Mapping) -> "CollectionIdentity":
+    def from_dict(cls, data: Mapping) -> CollectionIdentity:
         return cls(model=data["model"], model_revision=data["model_revision"],
                    chunking=data["chunking"], sparse_parameters=data.get("sparse_parameters"))
 
-    def differences(self, other: "CollectionIdentity") -> list[str]:
+    def differences(self, other: CollectionIdentity) -> list[str]:
         """``key: mine != other`` for each key that differs (a sparse parameter by name)."""
         out = []
         for key in ("model", "model_revision", "chunking"):
@@ -220,6 +225,18 @@ def settings_identity(settings: Settings, options: ChunkingOptions | None = None
                               model_revision=dense_model_revision(settings.model_name),
                               chunking=options.version,
                               sparse_parameters=sparse_parameters(settings))
+
+
+def model_cache_dir(settings: Settings) -> str:
+    """Where the pinned model files are cached: ``RAG_ENGINE_MODEL_CACHE``
+    (``settings.model_cache``), else fastembed's default (``FASTEMBED_CACHE_PATH``, else
+    ``<temporary directory>/fastembed_cache``), the directory the BM25 encoder uses too."""
+    import tempfile
+
+    if settings.model_cache:
+        return settings.model_cache
+    return os.environ.get("FASTEMBED_CACHE_PATH") or os.path.join(tempfile.gettempdir(),
+                                                                  "fastembed_cache")
 
 
 def sparse_label(parameters: Mapping | None) -> str | None:
@@ -290,7 +307,7 @@ class WorkItem:
         return json.dumps(dataclasses.asdict(self), ensure_ascii=False, sort_keys=True)
 
     @classmethod
-    def from_dict(cls, data: Mapping) -> "WorkItem":
+    def from_dict(cls, data: Mapping) -> WorkItem:
         missing = [f.name for f in dataclasses.fields(cls) if f.name not in data]
         if missing:
             raise ValueError(f"missing {', '.join(missing)}")
@@ -538,7 +555,7 @@ def embed_work(
     check_digit_lines: bool = DEFAULT_CHECK_DIGIT_LINES,
     layout: CollectionLayout | None = None,
     ingestion_date: str | None = None,
-    on_progress: Optional[Callable[[StageStats, WorkItem, str], None]] = None,
+    on_progress: Callable[[StageStats, WorkItem, str], None] | None = None,
 ) -> StageStats:
     """Chunk, check and embed each filing of ``items`` into its spool; no vault, no Qdrant.
 
@@ -658,8 +675,8 @@ def load_work(
     dim: int,
     keep_spool: bool = DEFAULT_KEEP_SPOOL,
     batch_size: int | None = None,
-    guard: Optional[Callable[[], None]] = None,
-    on_progress: Optional[Callable[[StageStats, WorkItem, str], None]] = None,
+    guard: Callable[[], None] | None = None,
+    on_progress: Callable[[StageStats, WorkItem, str], None] | None = None,
 ) -> StageStats:
     """Upsert the spool of each filing of ``items`` into ``collection``, then record it.
 
@@ -800,8 +817,9 @@ def run_pipeline(conn, *, corpus: str, collection: str, doc_types: Sequence[str]
                  max_missing_lines: int = DEFAULT_MAX_MISSING_LINES,
                  check_digit_lines: bool = DEFAULT_CHECK_DIGIT_LINES,
                  keep_spool: bool = DEFAULT_KEEP_SPOOL, batch_size: int | None = None,
-                 guard: Optional[Callable[[], None]] = None, ingestion_date: str | None = None,
-                 on_stage: Optional[Callable[[str, Any], None]] = None,
+                 guard: Callable[[], None] | None = None, ingestion_date: str | None = None,
+                 refused: list | None = None,
+                 on_stage: Callable[[str, Any], None] | None = None,
                  on_progress=None) -> PipelineResult:
     """:func:`plan_work`, :func:`write_work` to ``work_path``, :func:`embed_work` and
     :func:`load_work` of what :func:`read_work` reads back, on one host: the same work file,
@@ -811,10 +829,11 @@ def run_pipeline(conn, *, corpus: str, collection: str, doc_types: Sequence[str]
     ``identity`` (:func:`check_identity`): a run whose settings differ from the collection's
     stops there instead of embedding spools every load would refuse. ``on_stage(name, value)``
     is called after each stage (``"plan"`` with the work list, ``"embed"`` and ``"load"`` with
-    their statistics).
+    their statistics); ``refused`` receives plan's ``(doc_id, reason)`` refusals, as they are
+    met (before ``on_stage("plan", ...)``).
     """
     check_identity(store, collection, identity)
-    refused: list = []
+    refused = [] if refused is None else refused
     work = plan_work(conn, corpus=corpus, collection=collection, doc_types=doc_types,
                      year_min=year_min, year_max=year_max, limit=limit, refused=refused)
     write_work(work_path, work)

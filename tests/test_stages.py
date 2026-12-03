@@ -489,7 +489,7 @@ def test_load_marks_ledger_and_deletes_spool(corpus_root, spool_dir, store):
     stats = _load(items, spool_dir, store, ledger)
     assert (stats.docs_done, stats.docs_failed) == (2, 0)
     assert [m[0] for m in ledger.marks] == ["d1", "d2"]
-    doc_id, chunks, payload = ledger.marks[0]
+    _doc_id, chunks, payload = ledger.marks[0]
     assert chunks > 0
     assert payload["chunking"] == "v2"
     assert payload["sparse"] == "Qdrant/bm25@" + "f" * 40
