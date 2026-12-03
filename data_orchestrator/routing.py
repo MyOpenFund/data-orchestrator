@@ -216,9 +216,10 @@ SKIP_EXHIBIT_TYPES_ENV = "DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES"
 DEFAULT_SKIPPED_EXHIBIT_TYPES: tuple[str, ...] = ("EX-31", "EX-32", "EX-10")
 #: The value of the setting that skips no exhibit.
 SKIP_NONE = "NONE"
-# An EDGAR exhibit type, upper-cased: EX- then letters, digits, dots, hyphens
-# or parentheses (EX-10, EX-10.1, EX-99.A, EX-3(I)), not ending with a dot.
-_EXHIBIT_TYPE = re.compile(r"EX-[0-9A-Z][0-9A-Z.()-]*(?<!\.)")
+# An EDGAR exhibit type, upper-cased: EX- then segments of letters, digits or
+# parentheses joined by single dots or hyphens (EX-10, EX-10.1, EX-99.A,
+# EX-3(I)); no empty segment, so no EX-10-, EX-10..1 or trailing dot.
+_EXHIBIT_TYPE = re.compile(r"EX-[0-9A-Z()]+(?:[.-][0-9A-Z()]+)*")
 
 
 def skipped_exhibit_types(environ=None) -> tuple[str, ...]:
@@ -230,8 +231,9 @@ def skipped_exhibit_types(environ=None) -> tuple[str, ...]:
     trimmed and upper-cased (EDGAR types are upper case); blank entries and
     repeats are dropped (order kept). Raises ``ValueError`` naming the variable
     on a list with no entry, or with an entry that is not an exhibit type
-    (``EX-`` then letters, digits, ``.``, ``-``, ``(``, ``)``; no space, no
-    trailing dot): a typo would otherwise skip nothing, silently.
+    (``EX-`` then segments of letters, digits, ``(``, ``)`` joined by one
+    ``.`` or ``-``; no space, no empty segment such as ``EX-10-`` or
+    ``EX-10..1``): a typo would otherwise skip nothing, silently.
     A section is skipped by :func:`is_skipped_section`.
     """
     environ = os.environ if environ is None else environ

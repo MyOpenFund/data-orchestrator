@@ -254,13 +254,16 @@ def test_skip_exhibits_prefix_rule(name, skipped):
     ("EX-99", ("EX-99",)),
     (" ex-31 , ,EX-99,EX-31,, ", ("EX-31", "EX-99")),   # trimmed, upper-cased, blanks and repeats out
     ("EX-10.1", ("EX-10.1",)),
+    ("EX-99.A,EX-3(I),EX-10.1.A,EX-99-1", ("EX-99.A", "EX-3(I)", "EX-10.1.A", "EX-99-1")),
 ])
 def test_the_skipped_exhibit_types_setting(raw, expected):
     assert routing.skipped_exhibit_types({SKIP_ENV: raw}) == expected
 
 
 @pytest.mark.parametrize("raw", [",", " , ,", "EX 10", "Item 7", "EX-", "EX-10.", "10",
-                                 "EX-10,EX-3 1", "EX-10;EX-31", "EX-*"])
+                                 "EX-10,EX-3 1", "EX-10;EX-31", "EX-*",
+                                 "EX-10-", "EX-10..1", "EX-10.-1", "EX-.1", "EX--10",
+                                 "EX-10.1-"])
 def test_the_skipped_exhibit_types_setting_refuses_what_is_no_exhibit_type(raw):
     with pytest.raises(ValueError, match=SKIP_ENV):
         routing.skipped_exhibit_types({SKIP_ENV: raw})
