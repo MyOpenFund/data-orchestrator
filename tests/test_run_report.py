@@ -407,10 +407,11 @@ def test_fatal_report_from_cli_carries_the_corpus(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "run_ingest", boom)
     monkeypatch.setattr(cli, "_append_report_jsonl", captured.append)
 
+    # Not company: an ingest run of that (hybrid) route exits 2 before any work.
     assert cli.main(["cb_corpus", "--no-vault", "--root", _cb_root(tmp_path),
-                     "--corpus", "company"]) == 1
+                     "--corpus", "pilot"]) == 1
     assert len(captured) == 1
-    assert captured[0]["corpus"] == "company"  # an explicit --corpus wins
+    assert captured[0]["corpus"] == "pilot"  # an explicit --corpus wins
     assert captured[0]["fatal"] == "RuntimeError: engine init failed"
 
 
