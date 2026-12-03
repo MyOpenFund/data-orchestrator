@@ -511,6 +511,18 @@ merged. Four things change for an existing installation:
    ```
 
    then install as usual and run `python tools/check_engine_pin.py`. The
+   engine keeps the version `0.3.0` while the pin moves between commits of
+   PR #16, so `pip install -e .` does not replace an engine already
+   installed at an earlier commit (the pin check then fails): reinstall it
+   from the pinned line,
+
+   ```bash
+   pip install --force-reinstall --no-deps "$(grep -o '"myopenfund-rag-engine[^"]*"' pyproject.toml | tr -d '"')"
+   ```
+
+   The pin also gains the engine's `onnx` extra (fastembed, onnxruntime):
+   the BM25 sparse encoder of the company stages runs on it. Passages are
+   still embedded with torch; `RAG_ENGINE_BACKEND=onnx` is still refused. The
    central-bank path keeps the same call into the engine and the v1
    chunking, byte-identical by the engine's goldens and
    `tests/test_engine_parity.py`, with two exceptions: the one rag-engine's
@@ -519,8 +531,13 @@ merged. Four things change for an existing installation:
    reserved keys of point 4.
 2. **`--corpus company` routes to `company-e5b-v2`**, a hybrid collection
    (see the README, "Collections & embedding model"). `company-e5b-v1` is no
-   longer the default; `vault --corpus company` exits 2 before any work (the
-   plan / embed / load stages write v2), its `--count-only` still counts.
+   longer the default; `vault --corpus company` exits 2 before any work, its
+   `--count-only` still counts. The message names what writes v2: the new
+   commands `data-orchestrator plan`, `embed` and `load`, or `vault --corpus
+   company --pipeline` (the three on one host; README, "Company filings:
+   plan, embed, load"). Their `rag_ingestions` rows carry the
+   `embedding_version` `e5-prefixes-v1+chunking-v2+Qdrant/bm25@<7 digits>`
+   (the central-bank rows keep `e5-prefixes-v1`).
    `vault --corpus company --collection company-e5b-v1` is refused too: the
    legacy v1 collection is frozen, no run extends it any more; so is a disk
    source run, `cb_corpus --corpus company` (exit 2, same check). A
@@ -552,3 +569,13 @@ WHERE corpus = 'central-bank'
 
 A non-zero count means those rows' points would lose the key on
 re-ingestion: decide before deploying whether that is wanted.
+
+New settings, all optional (README configuration table): the coverage gate of
+`embed` (`DATA_ORCHESTRATOR_COVERAGE_MAX_MISSING_LINES`, default `0`;
+`DATA_ORCHESTRATOR_COVERAGE_CHECK_DIGIT_LINES`, default `true`) and
+`DATA_ORCHESTRATOR_KEEP_SPOOL` (default `false`); an invalid value stops
+every run with exit 2, as the other settings do. `RAG_ENGINE_SPARSE_AVG_LEN`
+must be set from the pilot's measured corpus mean before the big company run.
+A repeated exhibit section (`EX-10#2`, company-corpus's name for the second
+`EX-10` of a filing) is now skipped as its type is
+(`DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES`).

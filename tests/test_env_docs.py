@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # Refused by the CLI's own checks (cli.main): the .env file, the log level,
 # the run policy, the supported types, the extra keys dropped from payloads,
-# the exhibit types not embedded, forced OCR without language data.
+# the exhibit types not embedded, the coverage gate and spool settings of the
+# company stages, forced OCR without language data.
 CLI_REFUSED = (
     "DATA_ORCHESTRATOR_DOTENV",
     "DATA_ORCHESTRATOR_LOG_LEVEL",
@@ -23,6 +24,9 @@ CLI_REFUSED = (
     "DATA_ORCHESTRATOR_SUPPORTED_MIME_TYPES",
     "DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS",
     "DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES",
+    "DATA_ORCHESTRATOR_COVERAGE_MAX_MISSING_LINES",
+    "DATA_ORCHESTRATOR_COVERAGE_CHECK_DIGIT_LINES",
+    "DATA_ORCHESTRATOR_KEEP_SPOOL",
     "QDRANT_PORT",
     "TESSDATA_PREFIX",
 )
