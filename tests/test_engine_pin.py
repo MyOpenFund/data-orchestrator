@@ -115,3 +115,20 @@ def test_the_engine_distribution_is_named_as_rag_engine_publishes_it():
     old = _pyproject().replace("myopenfund-rag-engine[", "rag-engine[")
     with pytest.raises(ValueError, match="not pinned"):
         pin.pinned_commit(old)
+
+
+def test_the_runbook_reinstall_command_finds_the_engine_dependency_line():
+    """SYNC-METADATA.md reinstalls the engine alone from the pin with
+    ``grep -o '<pattern>' pyproject.toml | head -1``: its pattern must match the
+    dependency line of this repository's ``pyproject.toml``, or the command
+    becomes ``pip install --force-reinstall --no-deps ""``."""
+    runbook = (pin.PYPROJECT.parent / "SYNC-METADATA.md").read_text(encoding="utf-8")
+    patterns = re.findall(r"grep -o '([^']*)' pyproject\.toml", runbook)
+    assert patterns, "the runbook's reinstall command is gone"
+    text = pin.PYPROJECT.read_text(encoding="utf-8")
+    for pattern in patterns:  # a basic regular expression, the same in Python here
+        found = re.findall(pattern, text)
+        assert found, f"{pattern!r} matches nothing in pyproject.toml"
+        spec = found[0].strip('"')
+        assert spec.startswith(f"{pin.DISTRIBUTION}[")
+        assert pin.pinned_commit(text) in spec

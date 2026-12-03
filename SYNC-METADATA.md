@@ -128,7 +128,7 @@ at `6be21ac`). If the check fails, reinstall the engine alone from the pin of
 `pyproject.toml`, then run the check again:
 
 ```bash
-pip install --force-reinstall --no-deps "$(grep -o '"rag-engine[^"]*"' pyproject.toml | head -1 | tr -d '"')"
+pip install --force-reinstall --no-deps "$(grep -o '"myopenfund-rag-engine[^"]*"' pyproject.toml | head -1 | tr -d '"')"
 ```
 
 No ingestion of `central-bank-e5b-v1` may run while `sync-metadata` writes. An
