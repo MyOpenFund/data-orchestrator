@@ -70,6 +70,7 @@ data-orchestrator/
     vault.py                 # Postgres connection + the rag_ingestions-backed ledger
     probe.py                 # facts probe (has_text_layer / page_count) for OCR policy
     sync_metadata.py         # sync-metadata: vault date metadata -> Qdrant payloads, no re-embedding
+    stages.py                 # company filings: plan / embed / load (work list, spool, hybrid collection)
     cli.py                    # console entrypoint (`data-orchestrator`)
     sources/
       vault.py                # source #1: vault-selected documents (any corpus)
@@ -83,7 +84,8 @@ the `vault` source:
 - **Macro** — `central-bank-corpus` (vault corpus `central-bank`): central-bank
   documents; its disk connector `cb_corpus` (`--no-vault`) remains as a fallback.
 - **Micro** — `company-corpus` (vault corpus `company`): company filings from
-  SEC EDGAR, read from the vault only (`vault --corpus company`).
+  SEC EDGAR, selected from the vault only, by the `plan` / `embed` / `load`
+  stages (`vault --corpus company --pipeline` on one host).
 
 ## Setup
 
@@ -141,7 +143,7 @@ the `vault` source:
    | `DATA_ORCHESTRATOR_EMBEDDING_MODEL` (else `RAG_ENGINE_MODEL`) | optional, overrides the embedding model (default `intfloat/multilingual-e5-base`; see [Collections](#collections--embedding-model)); `RAG_ENGINE_MODEL`, the engine's own name for it, is read when this one is unset |
    | `DATA_ORCHESTRATOR_EMBEDDING_DIM` (else `RAG_ENGINE_DIM`) | vector dimension of that model. Not needed for the default model (768); **required for any other model** (`RAG_ENGINE_DIM` is read when this one is unset), else exit 2. A dimension that is not the loaded model's is a fatal error before any document |
    | `RAG_ENGINE_BATCH_SIZE` | optional, points per write to Qdrant (default `100`) |
-   | `RAG_ENGINE_BACKEND` | leave unset (default `torch`): ingestion uses the torch backend, the one this package installs. `onnx`, the engine's backend for search services, is not installed here and is refused on an ingest run (`error: RAG_ENGINE_BACKEND='onnx': ingestion uses the torch backend, …`, exit 2, before any work), like any other value |
+   | `RAG_ENGINE_BACKEND` | leave unset (default `torch`): ingestion uses the torch backend, the one this package installs. `onnx`, the engine's backend for search queries, is refused on an ingest run (passages are embedded with torch; the `onnx` extra is installed for the BM25 sparse encoder only) (`error: RAG_ENGINE_BACKEND='onnx': ingestion uses the torch backend, …`, exit 2, before any work), like any other value |
    | `RAG_ENGINE_SEARCH_LIMIT` / `RAG_ENGINE_SEARCH_MAX_LIMIT` / `RAG_ENGINE_PARITY_MIN` / `RAG_ENGINE_ONNX_THREADS` | leave unset (defaults `10`, `50`, `0.999`, none). Settings of the engine's search side: ingestion does not use them, but the engine reads all of its settings at once, so an invalid value (not a number, a limit below 1, a parity outside `(0, 1]`) stops an ingest run with exit 2 |
    | `DATA_ORCHESTRATOR_DOTENV` | optional (default: unset, the `.env` is searched as described below), **real environment only** (never read from a `.env`): explicit path of the `.env` to load instead of searching (a relative path is resolved against the current directory; the absolute path is what is read and printed); a missing file is an error (exit 2 from the CLI, `FileNotFoundError` for a library caller) |
    | `DATA_ORCHESTRATOR_PG_KEEPALIVES_IDLE` / `_INTERVAL` / `_COUNT` | optional, TCP keepalives of the vault connection (libpq `keepalives_idle`, `keepalives_interval`, `keepalives_count`; always on; defaults `30` s, `10` s, `3`): while the connection is **idle**, a dead peer (a laptop asleep, a dropped link) is noticed within idle + interval x count seconds. Keepalives do not fire while a request waits for an answer: see the next line. A whole number >= 1, else exit 2 |
@@ -149,9 +151,18 @@ the `vault` source:
    | `DATA_ORCHESTRATOR_LOG_LEVEL` | optional, level of the log lines the CLI sends to stderr (this package's and the engine's: model loaded, collection created, a text file with invalid bytes, …): `DEBUG`, `INFO` (default), `WARNING`, `ERROR`, `CRITICAL`; anything else is an error (exit 2) |
    | `DATA_ORCHESTRATOR_STATE_DIR` | optional, where the `--no-vault` file ledger and run reports are written; defaults to `<repo>/state` (`~` is expanded) |
    | `DATA_ORCHESTRATOR_SUPPORTED_MIME_TYPES` | optional comma list narrowing the types the vault selection offers to the engine (default: every type the pinned engine reads; see [Supported document types](#supported-document-types)); a type the engine cannot read is an error (exit 2) |
-   | `DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS` | optional comma list of the keys of the vault's `extra` (and of a manifest row's fields outside the vault's columns) left out of every payload by design, silently and without being counted (default `html_path,alt_urls,alt_source_urls,local_path,pdf_path,text_path,primary_path,submission_path`: a path on the producer's machine, other addresses of the document, paths in the corpus, the last four the company corpus's other artefacts; see [Qdrant payload](#qdrant-payload)). `none` drops no key; unset or blank is the default. A vault column (`title`, `document_url`, `date_precision`, `date_kind`, `entity_scheme`, `entity_value`, ...: the column always wins) or a key the engine writes or derives itself is refused (`pdf_url` and `bank_code`, former column names, are ordinary keys of `extra` since the contract's transition cleanup and may be named; the `cb_corpus` disk source refuses a manifest row carrying either, `legacy_key`), as is a list with no entry (exit 2) |
+   | `DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS` | optional comma list of the keys of the vault's `extra` (and of a manifest row's fields outside the vault's columns) left out of every payload by design, silently and without being counted (default `html_path,alt_urls,alt_source_urls,local_path,pdf_path,text_path,primary_path,submission_path,sources,sections_path,markdown_path`: a path on the producer's machine, other addresses of the document, paths in the corpus, then the company corpus's other artefacts, the inventory of a filing's EDGAR documents (`sources`, kept in the vault) and the paths of its Markdown and sidecar; see [Qdrant payload](#qdrant-payload)). `none` drops no key; unset or blank is the default. A vault column (`title`, `document_url`, `date_precision`, `date_kind`, `entity_scheme`, `entity_value`, ...: the column always wins) or a key the engine writes or derives itself is refused (`pdf_url` and `bank_code`, former column names, are ordinary keys of `extra` since the contract's transition cleanup and may be named; the `cb_corpus` disk source refuses a manifest row carrying either, `legacy_key`), as is a list with no entry (exit 2) |
+   | `DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES` | optional comma list of the exhibit types of a company filing whose sections are stored as Markdown but **not embedded** (default `EX-31,EX-32,EX-10`: the certifications, the same boilerplate in every filing, and the material contracts, embedded later). A section is skipped when its name equals an entry or starts with the entry and a dot: with `EX-10`, `EX-10` and `EX-10.1` are skipped, `EX-101` (XBRL) is not; the `#<n>` company-corpus gives a repeated type (`EX-10#2`) is left out first. Entries are trimmed and upper-cased (`ex-31` is `EX-31`); blank entries and repeats are dropped. `none` skips no exhibit; unset or blank is the default. An entry that is not an exhibit type (`EX-` then segments of letters, digits, `(`, `)` joined by one `.` or `-`; no space, no empty segment: `EX 10`, `Item 7`, `EX-10.`, `EX-10-`, `EX-10..1`) or a list with no entry is an error (exit 2), since a typo would otherwise skip nothing, silently. See [Collections](#collections--embedding-model) |
+   | `DATA_ORCHESTRATOR_COVERAGE_MAX_MISSING_LINES` | optional whole number >= 0, default `0`: the lines of a section of a company filing its chunks may lose before the **coverage gate** refuses the whole filing (`embed`: no spool, counted in `docs_refused_coverage`; see [Company filings](#company-filings-plan-embed-load)). `0` refuses any missing line. Anything else is an error (exit 2) |
+   | `DATA_ORCHESTRATOR_COVERAGE_CHECK_DIGIT_LINES` | optional `true`/`false` (`1`/`0`, `yes`/`no`, `on`/`off`), default `true`: the coverage gate also checks the lines of digits without a letter (numeric table rows, page numbers); `false` checks lines with a letter only. Anything else is an error (exit 2) |
+   | `DATA_ORCHESTRATOR_KEEP_SPOOL` | optional `true`/`false`, default `false`: `load` keeps each spool file once it is loaded and recorded (as `--keep-spool`); by default it deletes it. Anything else is an error (exit 2) |
+   | `RAG_ENGINE_SPARSE_AVG_LEN` | **set it before the big company run**: the average number of terms (stemmed words without stopwords, not e5 tokens) of a chunk of the corpus, the `avg_len` of the BM25 sparse vectors (read by rag-engine; default `256.0`, fastembed's). It changes every passage vector and must be the same for a whole collection: the pilot measures the corpus mean (`embed` prints it and writes it to its report, `bm25_terms.mean`), and the value goes into the `.env` of every host that runs `embed` or `load`. The collection records it with the other BM25 parameters; a spool encoded with another value is refused by `load` (see [Company filings](#company-filings-plan-embed-load)). A number above 0, else exit 2 |
+   | `RAG_ENGINE_SPARSE_MODEL` / `RAG_ENGINE_SPARSE_MODEL_REVISION` / `RAG_ENGINE_SPARSE_LANGUAGE` / `RAG_ENGINE_SPARSE_K` / `RAG_ENGINE_SPARSE_B` / `RAG_ENGINE_SPARSE_TOKEN_MAX_LENGTH` | leave unset (defaults `Qdrant/bm25` at the revision the engine pins, `english`, `1.2`, `0.75`, `40`): the other BM25 parameters of the company collection (read by rag-engine; recorded with the collection like `RAG_ENGINE_SPARSE_AVG_LEN`). An invalid value (an unpinned revision, `b` outside `[0, 1]`, ...) is an error on every run (exit 2) |
+   | `RAG_ENGINE_MODEL_CACHE` | optional, where the pinned model files are cached (read by rag-engine): the BM25 stopword files and the e5 `tokenizer.json` of `embed`, fetched once from the Hugging Face Hub at their pinned revision and checked by SHA-256 (default: `FASTEMBED_CACHE_PATH`, else `<temporary directory>/fastembed_cache`); the torch model too. **Set it on a Mac** (e.g. `~/models`): macOS purges the temporary directory, and an offline run then finds no file |
    | `DATA_ORCHESTRATOR_DEGRADED_FAILURE_RATIO` | optional plain decimal in `[0, 1]`, default `0.10` (see [Run reports](#run-reports-and-exit-codes)); anything else is an error (exit 2) |
    | `DATA_ORCHESTRATOR_REPORT_DOC_IDS` | optional whole number >= 0, default `20`: how many `doc_id`s of the documents skipped, never read, a run report names per kind (`bad_local_path_doc_ids`, `refused_contract_doc_ids`; the counts beside them are always whole; `0` names none). Anything else is an error (exit 2) |
+
+   On a host without a GPU (a NAS, a CI runner), every command may print one `[W:onnxruntime:… GetPciBusId]` warning on stderr: qdrant-client imports fastembed, which loads the ONNX runtime, and the runtime logs that it found no PCI device. It is harmless; nothing reads it, and the exit code and the `error:` lines are unchanged.
 
 3. **Qdrant** reachable at `QDRANT_HOST:QDRANT_PORT`.
 
@@ -320,14 +331,186 @@ them, and
 data-orchestrator vault --corpus company
 ```
 
-ingests the vault's selection into `company-e5b-v1`, reading each file under
-`COMPANY_CORPUS_ROOT`. The payload is the vault row's
+ingested the vault's selection into `company-e5b-v1` (the PDFs, one unnamed
+vector) until the company route moved to the hybrid collection
+`company-e5b-v2` (see [Collections](#collections--embedding-model)). That
+collection is not written by the per-document ingestion: `vault --corpus
+company` now exits 2 before any work, naming it (`--count-only` still
+counts the selection), whatever `--collection` names (`company-e5b-v1` is
+frozen), as does `cb_corpus --corpus company`, naming the stages that write
+it: `plan`, `embed`, `load`, or the three on one host with `vault --corpus
+company --pipeline` (see [Company filings](#company-filings-plan-embed-load)).
+Files are
+read under `COMPANY_CORPUS_ROOT`. The payload is the vault row's
 ([Qdrant payload](#qdrant-payload)), `entity_scheme` / `entity_value` and the
 company extras (`cik`, `sec_form`, `accession`, `company`, `ticker`, ...)
 included. The former disk connector (`data-orchestrator company`, the
 `company` extra, `company_corpus.rag.iter_items`, its payload with `source:
 company-corpus`, `url`) is gone: `data-orchestrator company` exits 2 naming
 the command above.
+
+## Company filings: plan, embed, load
+
+The 10-Ks of the company corpus (doc type `A1`, company-corpus 0.6.0: one
+Markdown file and one sidecar of sections per filing, `local_path` the `.md`,
+the sidecar's path in `extra.sections_path`) go into the hybrid collection
+`company-e5b-v2` in three resumable stages (`data_orchestrator.stages`), so
+that the compute can run on a host that reaches neither the vault nor Qdrant:
+
+```bash
+data-orchestrator plan --corpus company --doctypes A1 --years 2016-2025 --out work.jsonl
+```
+
+```bash
+data-orchestrator embed --work work.jsonl --spool spool
+```
+
+```bash
+data-orchestrator load --work work.jsonl --spool spool
+```
+
+`--corpus company` is the default of the three; `--doctypes` defaults to the
+route's section doc types (`A1`, the only one accepted). On one host,
+`vault --corpus company --pipeline` chains them (work list under
+`<state dir>/work/`, or `--out`; spool `<state dir>/spool/<collection>`, or
+`--spool`), the shared collection lock held on a vault session for plan and
+embed, then on a new session opened after embedding for load (a session
+rarely outlives hours of embedding on a laptop); it checks the collection's
+recorded identity (below) before the model is loaded. Plain `vault --corpus company` stays refused (exit 2), naming
+the stages.
+
+- **`plan`** (vault, no Qdrant) selects what the collection has not ingested:
+  the vault source's anti-join against `rag_ingestions` for the collection,
+  restricted to the Markdown rows (`text/markdown`), the doc types and the year
+  window (`--years YYYY-YYYY` or `YYYY`, or `--year-min` / `--year-max`), at
+  most `--limit` filings, in `doc_id` order. It writes the **work list**
+  (JSON Lines: `doc_id`, `local_path`, `sections_path`, `payload`, `title`),
+  with paths relative to the corpus data root so the list travels with the
+  files. The payload is the vault row's ([Qdrant payload](#qdrant-payload));
+  the title is the MCP's `filing_title` format, from the payload's `company`,
+  `sec_form`, `period_of_report` and `date` (the filing date): `MICROSOFT CORP
+  10-K for the period ended 2022-06-30, filed 2022-07-28` (`<company> <form>,
+  filed <date>` without a period). A row it cannot plan (no `sections_path`, a
+  path the documents contract refuses, no `company` or `sec_form`) is left out,
+  named on stderr and in the report (`docs_refused_plan`,
+  `refused_plan_doc_ids`).
+- **`embed`** (no vault, no Qdrant: a rented GPU needs the work list, the
+  Markdown and sidecars under `COMPANY_CORPUS_ROOT` or `--root`, and the
+  model files) chunks each filing section by section (chunking v2 with
+  `min_chunk_word_count=0`: plain v2 drops short Items, and the gate would
+  then refuse every real 10-K), leaves out the exhibit types of
+  `DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES`, runs the **coverage gate**
+  (`DATA_ORCHESTRATOR_COVERAGE_MAX_MISSING_LINES`,
+  `DATA_ORCHESTRATOR_COVERAGE_CHECK_DIGIT_LINES`), embeds the chunks (dense
+  e5, torch; sparse BM25, fastembed) and writes **one spool file per filing**,
+  `<spool>/<doc_id>.npz`, atomically. Each section's points carry as
+  `source_url` the URL of the section's own source document (the sidecar's
+  `sources[].url` of its `source`: an exhibit filed as its own document cites
+  that document, an Item the primary document; spec 5.9), and `document_url`
+  stays the row's (the primary document); a part of a split complete
+  submission (before ~2001, empty url) keeps the row's `source_url`. A
+  filing whose spool reads cleanly, for the same Markdown (the work item's
+  `sha256`: a filing converted again is embedded again), with
+  the same model, chunking and BM25 parameters is skipped; a spool that fails
+  to read (a killed process) or was made with other parameters is written
+  again (`spools_rewritten`). A filing the gate refuses gets no spool and is
+  counted apart (`docs_refused_coverage`, named in
+  `refused_coverage_doc_ids` and on stderr with the section and the lines
+  lost). A missing file, a sidecar that does not tile the Markdown or of
+  another schema fails that filing, named; the run goes on. Its report is
+  appended to `<state dir>/runs.jsonl` (no vault). It also prints and
+  reports (`bm25_terms`: `chunks`, `mean`, `median`, and the `avg_len` the
+  spools were encoded with) the **BM25 term count of the chunks** of the
+  spools it wrote or kept, read back from the sparse vectors: the measure
+  `RAG_ENGINE_SPARSE_AVG_LEN` is set from (the 25 pilot 10-Ks: mean 83.4,
+  median 60).
+- **`load`** (vault and Qdrant) creates or checks the collection
+  (`core.prepare_collection`: the hybrid layout and the company payload
+  indexes), then per filing: already in `rag_ingestions` for the collection:
+  skipped (its leftover spool removed); no spool: counted (`docs_no_spool`);
+  else the spool is upserted (`rag_engine.spool.load_spool`), then the filing
+  is recorded in `rag_ingestions` (chunk count; `embedding_version`
+  `e5-prefixes-v1+chunking-v2+min_words=0+Qdrant/bm25@<revision, 7 digits>`), then the
+  spool is deleted unless `--keep-spool` / `DATA_ORCHESTRATOR_KEEP_SPOOL`
+  (a spool that cannot be deleted is named and counted,
+  `spools_not_removed`, never a failure: the filing is in). A `--spool`
+  directory that does not exist is a usage error (exit 2).
+  **Any error before the record means not loaded**: no record, the spool is
+  kept, the filing is named, and the next run loads it again (point ids are
+  deterministic: loading twice changes nothing). A spool replaces every
+  point of its `doc_id`; a spool with no chunk removes them. The shared
+  collection lock is checked before each filing, as in an ingest run.
+
+**The collection records what its vectors depend on**: the dense model and
+the revision the embed host requested it at, the chunking profile and the BM25
+parameters (model, revision, language, `k`, `b`, `avg_len`, token length), in
+the Qdrant collection's metadata (key `data_orchestrator_identity`). The dense
+revision is the embedder's own `model_revision`: rag-engine's torch backend
+loads `intfloat/multilingual-e5-base` at the commit its ONNX query side is
+pinned to (`rag_engine.embedding.ONNX_MODELS`), so two embed hosts load the
+same snapshot whatever the Hub's `main` is. Only the commit is pinned (the
+torch weight files are not hashed as the ONNX ones are). A model the engine
+does not pin (no revision, or a branch name) cannot define a collection:
+`embed` and `--pipeline` exit 2 before any work. The chunking is recorded as
+`v2+min_words=0` (the v2 profile and its override). The first `load` records the
+load host's settings once a spool matches them; from then on a spool is
+loaded only if it carries the recorded values: a spool embedded with another
+`RAG_ENGINE_SPARSE_AVG_LEN` (a GPU host whose `.env` differs, say) is refused
+by name (`SpoolError ... (identity): sparse_parameters ...`), never mixed in;
+`--pipeline` refuses to start when this host's settings differ. A collection
+that holds points but records no identity is refused whole (exit 1). **A
+collection with no point** (a first load that failed after recording, say)
+does not hold its identity: the next load records its own settings again.
+`rag_ingestions` records each filing with the `embedding_version` of the
+collection's identity, not of the load host's settings. **Set
+`RAG_ENGINE_SPARSE_AVG_LEN` to the corpus mean measured by the pilot before
+the big run**, on every host.
+
+**The pilot goes into a scratch collection**, never `company-e5b-v2`: its
+first load would record the default `avg_len` (256.0) there, and every spool
+of the big run (encoded with the measured mean) would then be refused.
+
+```bash
+data-orchestrator plan --corpus company --years 2024 --limit 20 --collection company-e5b-v2-pilot --out pilot.jsonl
+data-orchestrator embed --work pilot.jsonl --spool pilot-spool
+data-orchestrator load --work pilot.jsonl --spool pilot-spool --collection company-e5b-v2-pilot
+```
+
+Read `bm25_terms.mean` from the embed report (or its summary line), set
+`RAG_ENGINE_SPARSE_AVG_LEN` to it in the `.env` of every host, then run the
+big one into `company-e5b-v2`. To reset a collection whose recorded identity
+is wrong (a pilot run into it by mistake): drop the Qdrant collection, then
+delete its rows of the ledger, or the anti-join of `plan` would skip those
+filings for ever:
+
+```sql
+DELETE FROM rag_ingestions WHERE collection = 'company-e5b-v2';
+```
+
+**Long runs: slice them.** Spools are deleted only by `load`, and a 10-K
+spool weighs about 3.5 MB (88.4 MB for the 25 pilot 10-Ks): ten years of
+10-Ks is about 18 GB of spool before the first load, more for the earlier
+years. Run the big job by year slices (`--years 2025`, then `2024`, ...),
+each `plan` / `embed` / `load` (or `--pipeline`) to the end before the next,
+or run the split stages and `load` after each `embed` slice. Check the free
+disk before each slice.
+
+**Reports and outcomes** follow the other runs ([Run
+reports](#run-reports-and-exit-codes)): one report per stage (`command`
+`plan`, `embed` or `load`; the pipeline writes the three), with `docs_seen`,
+`docs_new`, `docs_failed`, `docs_skipped`, `docs_empty`,
+`docs_refused_coverage`, `chunks_written` and the coverage sums
+(`coverage_lines`, `coverage_missing`). The coverage and plan refusals are
+counted apart from `docs_failed` and named, and count as failures for the
+outcome, as a refused `local_path` does: a stage that refuses more than the
+degraded ratio exits 3. `rag_ingestions` has no column for the coverage
+result: it is in the spool (kept with `--keep-spool`) and summed in the run
+report.
+
+**On a rented GPU**: run `plan` on the Mac, carry the work list with the
+Markdown and sidecars it names (and the model cache) to the GPU, run `embed`
+there with the same `RAG_ENGINE_SPARSE_*` settings, carry the spool back,
+run `load` on the Mac.
 
 ### Path resolution convention
 
@@ -385,12 +568,13 @@ vault.
 data-orchestrator cb_corpus --banks ecb --no-vault
 ```
 
-The company (SEC EDGAR) corpus, from the vault — routes to `company-e5b-v1`
-via `routing.collection_name(--corpus)`; files are read under
-`COMPANY_CORPUS_ROOT`.
+The company (SEC EDGAR) filings, Markdown cut by section, into the hybrid
+`company-e5b-v2`: plan, embed and load on one host (the Mac), files read under
+`COMPANY_CORPUS_ROOT` (see [Company filings](#company-filings-plan-embed-load)
+for the three stages run apart).
 
 ```bash
-data-orchestrator vault --corpus company
+data-orchestrator vault --corpus company --pipeline --years 2016-2025
 ```
 
 Facts probe: fills `has_text_layer` / `page_count` for a corpus's documents
@@ -505,8 +689,10 @@ built here.
 
 ## Run reports and exit codes
 
-Every ingest run (`vault`, `cb_corpus`) writes a telemetry row to
-the vault's `runs` table (or appends `state_dir()/runs.jsonl` with
+Every ingest run (`vault`, `cb_corpus`) and every company stage (`plan`,
+`load`, and `embed`, which appends to `state_dir()/runs.jsonl`: it has no
+vault; see [Company filings](#company-filings-plan-embed-load)) writes a
+telemetry row to the vault's `runs` table (or appends `state_dir()/runs.jsonl` with
 `--no-vault`): run id, `corpus`, per-source counters and the outcome — on a
 fatal error too, best effort (a vault that cannot be reached cannot record it;
 the failure is said on stderr, `warning: failed to write run report to vault:`
@@ -642,6 +828,28 @@ model's dimension. An existing collection is checked before any document and
 refused when it is anything else: another dimension, named vectors, or **a
 distance other than cosine**.
 
+**Per-corpus routes** (`routing.ROUTING`). Each corpus's route gives the
+`v<n>` of its default collection and its layout:
+
+| corpus | default collection | layout | section doc types |
+|---|---|---|---|
+| `central-bank` | `central-bank-e5b-v1` | one unnamed cosine vector | none |
+| `company` | `company-e5b-v2` | hybrid: the engine's `CollectionLayout()` (named dense vector `dense`, sparse BM25 vector `bm25` with IDF, int8 scalar quantisation kept in RAM, original vectors, payload and sparse index on disk) | `A1` (10-K Markdown cut by section, with its `sections_path` sidecar) |
+
+`--collection` changes the name, never the layout: the corpus decides it.
+`core.prepare_collection` creates or checks a collection with its route's
+layout before anything is written: a hybrid collection then gets the company
+payload indexes (`rag_engine.store.COMPANY_INDEXES`: `doc_id`,
+`entity_value`, `doc_type`, `sec_form`, `section`, `section_kind`,
+`language`, `date`, `date_start`, `date_end`, `accepted_at`, `year`), and
+`sync-metadata` reads and creates that list on any collection of named
+vectors (the list follows the collection, not `--corpus`). A `company-e5b-v2` that
+exists as one unnamed vector is refused (`CollectionMismatchError ...: use
+another --collection`), as is the single-vector path into a hybrid
+collection. The exhibit sections of a filing named by
+`DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES` (default `EX-31`, `EX-32`, `EX-10`)
+are stored in the Markdown but not embedded.
+
 ## Qdrant payload
 
 Every chunk's Qdrant point carries:
@@ -666,8 +874,11 @@ before the contract may still hold one (2,294 central-bank rows have
 `extra` whose value is null is left out (not counted, even a reserved one). The keys of `extra` named by
 `DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS` (default `html_path`, a path on
 the producer's machine; `alt_urls` and `alt_source_urls`, lists of other
-addresses of the document; `local_path`) are **dropped by design**: never
-sent, never counted as reserved keys. The `cb_corpus` disk source builds the
+addresses of the document; `local_path`; the company corpus's artefact paths
+`pdf_path`, `text_path`, `primary_path`, `submission_path`, `sections_path`,
+`markdown_path`; and `sources`, the inventory of a filing's EDGAR documents,
+which stays in the vault) are **dropped by design**: never sent, never
+counted as reserved keys. The `cb_corpus` disk source builds the
 same payload from the manifest (see [its section](#cb_corpus--the-central-bank-corpus)).
 Points ingested before the links were sent (no `document_url`, an
 `html_path`) are aligned by `sync-metadata --include-links`.
@@ -710,7 +921,9 @@ on real data. The key is `chunk_number`, not `chunk_index`.
 ### Reserved payload keys
 
 The engine writes `doc_id`, `filename`, `chunk_number`, `ingestion_date`,
-`text` and `page` itself, derives `date_start` and `date_end`, and
+`text`, `page`, `context`, `section` and `section_kind` itself (the last
+three since rag-engine 0.3.0, on section points), derives `date_start` and
+`date_end`, and
 **refuses** metadata that sets one of them (a `doc_id` equal to the
 document's is accepted). Policy of this repo, applied where metadata it does
 not own enters:
@@ -809,7 +1022,8 @@ write but the stated rows ([SYNC-METADATA.md](SYNC-METADATA.md#after-the-documen
 or blank column removes the key) and the keys of `extra` dropped by design
 (`DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS`, default `html_path`,
 `alt_urls`, `alt_source_urls`, `local_path`, `pdf_path`, `text_path`,
-`primary_path`, `submission_path`): an ingestion never sends these,
+`primary_path`, `submission_path`, `sources`, `sections_path`,
+`markdown_path`): an ingestion never sends these,
 so they are expected absent and removed from the points that still carry
 them, the way an absent owned key is removed. They appear in the summary and
 the CSV like the other keys (a list as JSON). A document written for its
@@ -818,6 +1032,20 @@ key. No point carries `mime_type` before this, so the first run writes every
 ledger document that has one in the vault. This is how a collection
 ingested before the links were sent is aligned (see
 [SYNC-METADATA.md](SYNC-METADATA.md#aligning-the-links-include-links)).
+
+**`--include-links` on a company collection (`company-e5b-v2`) resets the
+per-section `source_url`.** The stages give each section's points the URL of
+its own source document (the sidecar's `sources[].url`: an exhibit's own
+`.htm`, the primary document for an Item; see
+["Company filings: plan, embed, load"](#company-filings-plan-embed-load)),
+while the vault row holds one `source_url` per filing (its index page).
+`sync-metadata` writes one value per document, so `--include-links` would
+set every point of a filing to the row's `source_url` and lose the
+per-section ones. This is a deliberate limit, not handled per point: do not
+run `--include-links` on a company v2 collection; restoring the per-section
+URLs means embedding and loading the filings again (`plan` with a fresh
+`--collection`, or after deleting their `rag_ingestions` rows). The dates,
+and `--include-title`, are unaffected.
 
 **Every point is read.** rag-engine copies the same metadata into every point
 of one ingestion (`ingest_document` hands one mapping to `build_payload` for
@@ -837,7 +1065,14 @@ seven of schema v1, the two date ones), then corrects the points: the
 order of the rag-engine README, which states that creating the two indexes
 before the points have their interval is safe (in `auto` mode a search keeps
 the legacy condition on `date` as a second way in, so a half-upgraded
-collection loses no document). `--create-indexes` does only that step and
+collection loses no document). The collection's own vectors decide the
+list, not `--corpus`: on a hybrid collection (named vectors, as
+`company-e5b-v2`) it is the company one instead
+(`rag_engine.store.COMPANY_INDEXES`, see
+[Collections](#collections--embedding-model)); on a single-vector one (as
+the legacy `company-e5b-v1`, under `--corpus company` too) the default one.
+A collection that does not exist yet takes its route's list.
+`--create-indexes` does only that step and
 exits, for an operator who wants it separate, or for a collection in Qdrant's
 strict mode without an index on `doc_id` (there the reads themselves are
 refused). A dry run never creates anything; it says which indexes are
@@ -1172,7 +1407,20 @@ without a key) and `DATA_ORCHESTRATOR_IT_QDRANT_KEYED` (`host:port` of a
 throwaway Qdrant started with `QDRANT__SERVICE__API_KEY=it-key-not-a-secret`
 and `QDRANT__SERVICE__READ_ONLY_API_KEY=it-ro-key-not-a-secret`). The suite
 deletes every collection of both Qdrants: never point them at one that holds
-data.
+data. One exception: `tests/integration/test_company_stages_e2e.py` (embed
+and load with the real BM25 encoder and e5 tokenizer) creates and deletes a
+collection of its own only. It needs `DATA_ORCHESTRATOR_IT_MODEL_CACHE` (a
+model cache with, or able to fetch, the pinned `Qdrant/bm25` files and the e5
+`tokenizer.json`; skipped without it) and, for its run of real filings,
+`DATA_ORCHESTRATOR_IT_COMPANY_CORPUS` (a company-corpus 0.6.0 data root;
+`DATA_ORCHESTRATOR_IT_COMPANY_LIMIT` filings, default 5). CI sets
+`DATA_ORCHESTRATOR_IT_MODEL_CACHE` (an `actions/cache` keyed on
+`pyproject.toml`, about 17 MB fetched on a cold cache) and no corpus, so it
+runs the synthetic filings and the BM25 term-count check, not the real ones:
+
+```bash
+DATA_ORCHESTRATOR_IT_QDRANT=localhost:6533 DATA_ORCHESTRATOR_IT_MODEL_CACHE=~/models DATA_ORCHESTRATOR_IT_COMPANY_CORPUS=~/company-corpus-data python -m pytest -m integration -q -s tests/integration/test_company_stages_e2e.py
+```
 
 Integration tests spin up throwaway containers via `docker run` (skipped
 automatically if Docker is unavailable and the variables above are unset): `postgres:16` and

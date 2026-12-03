@@ -128,7 +128,7 @@ at `6be21ac`). If the check fails, reinstall the engine alone from the pin of
 `pyproject.toml`, then run the check again:
 
 ```bash
-pip install --force-reinstall --no-deps "$(grep -o '"rag-engine[^"]*"' pyproject.toml | head -1 | tr -d '"')"
+pip install --force-reinstall --no-deps "$(grep -o '"myopenfund-rag-engine[^"]*"' pyproject.toml | head -1 | tr -d '"')"
 ```
 
 No ingestion of `central-bank-e5b-v1` may run while `sync-metadata` writes. An
@@ -543,6 +543,13 @@ rm -f ~/data-orchestrator-readonly.env
 ```
 
 ## Aligning the links (`--include-links`)
+
+> **Not on a company v2 collection.** The points of a company filing in
+> `company-e5b-v2` carry the `source_url` of their own section (an exhibit's
+> own document, the primary document for an Item), not the row's one. This
+> command writes one value per document: `--include-links` there would reset
+> every exhibit's `source_url` to the filing's. Leave it off for that
+> collection (README, "Qdrant payload").
 
 Points ingested before the vault source sent `document_url`, `source_url`
 and `mime_type` have none of them, and may carry keys of `extra` that are now

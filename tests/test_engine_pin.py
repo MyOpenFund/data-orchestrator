@@ -13,7 +13,7 @@ OTHER = "b" * 40
 
 def _pyproject(sha=SHA):
     return ('[project]\nname = "x"\ndependencies = [\n    "psycopg2-binary>=2.9",\n'
-            f'    "rag-engine[ingest,torch] @ git+https://github.com/MyOpenFund/rag-engine@{sha}",\n]\n')
+            f'    "myopenfund-rag-engine[ingest,torch] @ git+https://github.com/MyOpenFund/rag-engine@{sha}",\n]\n')
 
 
 class _Dist:
@@ -39,9 +39,9 @@ def test_pinned_commit_reads_the_sha_of_the_dependency_line():
 
 
 @pytest.mark.parametrize("text", [
-    '[project]\ndependencies = ["rag-engine[ingest,torch]>=0.1"]\n',                        # not pinned
-    '[project]\ndependencies = ["rag-engine @ git+https://github.com/MyOpenFund/rag-engine@main"]\n',  # a branch
-    '[project]\ndependencies = ["rag-engine @ git+https://github.com/MyOpenFund/rag-engine@abc1234"]\n',  # short
+    '[project]\ndependencies = ["myopenfund-rag-engine[ingest,torch]>=0.1"]\n',                        # not pinned
+    '[project]\ndependencies = ["myopenfund-rag-engine @ git+https://github.com/MyOpenFund/rag-engine@main"]\n',  # a branch
+    '[project]\ndependencies = ["myopenfund-rag-engine @ git+https://github.com/MyOpenFund/rag-engine@abc1234"]\n',  # short
 ])
 def test_a_dependency_that_is_not_pinned_by_a_full_sha_is_an_error(text):
     with pytest.raises(ValueError, match="not pinned"):
@@ -104,4 +104,31 @@ def test_check_reads_the_contract_pin_with_its_subdirectory(capsys):
 
 
 def test_check_all_checks_every_pinned_distribution():
-    assert pin.DISTRIBUTIONS == ("rag-engine", "vault-contract")
+    assert pin.DISTRIBUTIONS == ("myopenfund-rag-engine", "vault-contract")
+
+
+def test_the_engine_distribution_is_named_as_rag_engine_publishes_it():
+    """rag-engine 0.3.0 is published as ``myopenfund-rag-engine`` (its
+    ``[project] name``): the check reads that distribution's metadata, and a
+    dependency line under the former name ``rag-engine`` is not its pin."""
+    assert pin.DISTRIBUTION == "myopenfund-rag-engine"
+    old = _pyproject().replace("myopenfund-rag-engine[", "rag-engine[")
+    with pytest.raises(ValueError, match="not pinned"):
+        pin.pinned_commit(old)
+
+
+def test_the_runbook_reinstall_command_finds_the_engine_dependency_line():
+    """SYNC-METADATA.md reinstalls the engine alone from the pin with
+    ``grep -o '<pattern>' pyproject.toml | head -1``: its pattern must match the
+    dependency line of this repository's ``pyproject.toml``, or the command
+    becomes ``pip install --force-reinstall --no-deps ""``."""
+    runbook = (pin.PYPROJECT.parent / "SYNC-METADATA.md").read_text(encoding="utf-8")
+    patterns = re.findall(r"grep -o '([^']*)' pyproject\.toml", runbook)
+    assert patterns, "the runbook's reinstall command is gone"
+    text = pin.PYPROJECT.read_text(encoding="utf-8")
+    for pattern in patterns:  # a basic regular expression, the same in Python here
+        found = re.findall(pattern, text)
+        assert found, f"{pattern!r} matches nothing in pyproject.toml"
+        spec = found[0].strip('"')
+        assert spec.startswith(f"{pin.DISTRIBUTION}[")
+        assert pin.pinned_commit(text) in spec

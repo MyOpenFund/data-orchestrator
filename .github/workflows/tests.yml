@@ -32,7 +32,7 @@ jobs:
       - name: The engine and the contract installed are the pinned commits
         run: python tools/check_engine_pin.py
       - name: Versions of the libraries that decide text and vectors
-        run: pip freeze | grep -i -E "^(chunknorris|pymupdf|sentence-transformers|torch|transformers|rag-engine|qdrant-client)\b"
+        run: pip freeze | grep -i -E "^(chunknorris|pymupdf|sentence-transformers|torch|transformers|myopenfund-rag-engine|qdrant-client|fastembed|onnxruntime)\b"
       # The documents contract (vault-contract) is pinned by commit in pyproject.toml.
       # tests/test_contract.py checks that this ref is that commit, that the package
       # installed is this checkout's contract/ directory file for file, and that the
@@ -69,6 +69,15 @@ jobs:
         with:
           path: ~/.cache/huggingface
           key: hf-${{ env.DATA_ORCHESTRATOR_EMBEDDING_MODEL }}
+      # tests/integration/test_company_stages_e2e.py needs the pinned Qdrant/bm25 files and
+      # the e5 tokenizer.json (no dense model: its dense vectors are the engine's
+      # FakeEmbedder). The engine fetches and verifies them on the first run; the pin in
+      # pyproject.toml decides which files, so it keys the cache.
+      - name: Cache the BM25 files and the e5 tokenizer
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/it-model-cache
+          key: it-model-cache-${{ hashFiles('pyproject.toml') }}
       - name: Install
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -76,4 +85,6 @@ jobs:
       - name: The engine and the contract installed are the pinned commits
         run: python tools/check_engine_pin.py
       - name: Integration tests (throwaway postgres + qdrant)
-        run: pytest -m integration -q
+        env:
+          DATA_ORCHESTRATOR_IT_MODEL_CACHE: ${{ runner.temp }}/it-model-cache
+        run: pytest -m integration -q -rs

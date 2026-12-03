@@ -400,7 +400,7 @@ longer exists would make a later run into that name skip those documents. The
 | A wrong collection: `RuntimeError: collection 'x' stores 384-d vectors but the embedding model produces 768-d: use another --collection` | `CollectionMismatchError: collection 'x': expected a single unnamed 768-d vector with Cosine distance, found 384-d vectors: use another --collection` |
 | A refused API key: this repository's `QdrantAuthError` (a `RuntimeError`) | rag-engine's `QdrantAuthError` (not a `RuntimeError`); same name and same message in the logs and in `runs.extra->>'fatal'` |
 | HTTP 401/403 on a write in the middle of a run: one failure per remaining document (a "degraded" run, exit 3) | **One fatal error**, exit 1: `QdrantAuthError: Qdrant refused the request (HTTP 401): check QDRANT_API_KEY (while writing document '…', after N document(s) ingested in this run)`. Documents already recorded stay recorded; the next run resumes after them. The run report counts them (`totals`, `sources`); it is written first, then the counts are printed under `Interrupted by a fatal error. Before it:` (not `Done.`), then the fatal line |
-| `RAG_ENGINE_BACKEND` did not exist | Leave it unset. `onnx` (the engine's backend for search services, not installed here) is refused with exit 2 before any work: ingestion uses the torch backend |
+| `RAG_ENGINE_BACKEND` did not exist | Leave it unset. `onnx` (the engine's backend for search queries; its extra is installed since the company stages, for the BM25 encoder only) is refused with exit 2 before any work: ingestion uses the torch backend |
 | `--ocr always` without `TESSDATA_PREFIX`: one error per PDF (a selection without PDFs went through) | A configuration error, refused with exit 2 before any work, whatever the selection holds: `error: forced OCR needs TESSDATA_PREFIX; set it or use --ocr auto/never` |
 | An unreadable extension: `ValueError: format '.html' is not supported by ChunkNorris` | `UnsupportedFormatError: format '.html' is not supported: '<path>' (supported: …)` (still one per-document error) |
 | An invalid `QDRANT_HTTPS`: fatal at store construction (exit 1, with a run report) | Exit 2 before any work, no report, like every invalid setting (`RAG_ENGINE_BATCH_SIZE`, `RAG_ENGINE_OCR_LANGUAGES`, `RAG_ENGINE_QDRANT_TIMEOUT`, …) |
@@ -425,7 +425,10 @@ Exit codes, the run report (`runs` table or `runs.jsonl`) and the
 ## Reserved payload keys
 
 The engine writes `doc_id`, `filename`, `chunk_number`, `ingestion_date`,
-`text` and `page` itself and refuses metadata that sets one of them. So that
+`text` and `page` itself (and, since rag-engine 0.3.0, `context`, `section`
+and `section_kind`: see ["rag-engine 0.3.0 and the company route
+v2"](#rag-engine-030-and-the-company-route-v2-2026-12)) and refuses metadata
+that sets one of them. So that
 one stray key cannot fail a document:
 
 - the **vault source** leaves such a key of `documents.extra` out of the
@@ -488,3 +491,104 @@ is for.
 Point ids depend only on `doc_id`, the page and the chunk position
 (`rag_engine.schema.point_id`, the algorithm this repository had): a document
 ingested again with the same chunking overwrites its points in place.
+
+## rag-engine 0.3.0 and the company route v2 (2026-12)
+
+The pin moves to rag-engine 0.3.0 (the company filings work: hybrid collection
+layout, sparse BM25, section points, spool): the pin is the merge commit of
+rag-engine PR #16 (`7474243`), the 0.3.0 release. Four things change for an existing installation:
+
+1. **The distribution is renamed** `rag-engine` → `myopenfund-rag-engine`
+   (same import package, `rag_engine`). Installing the new pin over an
+   environment that holds the old distribution leaves both registered over
+   the same files, and a later `pip uninstall rag-engine` would delete the
+   engine's files. Before `pip install -e .`, remove the old one:
+
+   ```bash
+   pip uninstall -y rag-engine
+   ```
+
+   then install as usual and run `python tools/check_engine_pin.py`. The
+   engine kept the version `0.3.0` while the pin moved between commits of
+   PR #16, so `pip install -e .` does not replace an engine already
+   installed at one of those commits (the pin check then fails): reinstall it
+   from the pinned line,
+
+   ```bash
+   pip install --force-reinstall --no-deps "$(grep -o '"myopenfund-rag-engine[^"]*"' pyproject.toml | tr -d '"')"
+   ```
+
+   The pin also gains the engine's `onnx` extra (fastembed, onnxruntime):
+   the BM25 sparse encoder of the company stages runs on it. Passages are
+   still embedded with torch; `RAG_ENGINE_BACKEND=onnx` is still refused. The
+   central-bank path keeps the same call into the engine and the v1
+   chunking, byte-identical by the engine's goldens and
+   `tests/test_engine_parity.py`, with two exceptions: the one rag-engine's
+   CHANGELOG declares (a `.md` / `.txt` whose YAML header follows a BOM or
+   ends its lines in CRLF is cut differently on re-ingestion), and the
+   reserved keys of point 4.
+
+   Record the environment before and after the install (`pip freeze >
+   freeze-before.txt`, then `freeze-after.txt`, and `diff` them): the `onnx`
+   extra adds fastembed and onnxruntime, and their dependencies can move
+   shared libraries (numpy, tokenizers, huggingface-hub) that the NAS's other
+   tools use. Roll back with `pip install -r freeze-before.txt` if anything
+   outside this repository breaks.
+
+   The torch passage embedder of `intfloat/multilingual-e5-base` now loads
+   the commit its ONNX query side is pinned to
+   (`rag_engine.embedding.ONNX_MODELS`, `d1287505…`) rather than the Hub's
+   `main`, on the central-bank path too. The weights are the same as long as
+   `main` is still that commit; a host whose model cache holds only another
+   snapshot downloads the pinned one on its first run (an offline host needs
+   it in its cache first).
+2. **`--corpus company` routes to `company-e5b-v2`**, a hybrid collection
+   (see the README, "Collections & embedding model"). `company-e5b-v1` is no
+   longer the default; `vault --corpus company` exits 2 before any work, its
+   `--count-only` still counts. The message names what writes v2: the new
+   commands `data-orchestrator plan`, `embed` and `load`, or `vault --corpus
+   company --pipeline` (the three on one host; README, "Company filings:
+   plan, embed, load"). Their `rag_ingestions` rows carry the
+   `embedding_version` `e5-prefixes-v1+chunking-v2+min_words=0+Qdrant/bm25@<7 digits>`
+   (the central-bank rows keep `e5-prefixes-v1`).
+   `vault --corpus company --collection company-e5b-v1` is refused too: the
+   legacy v1 collection is frozen, no run extends it any more; so is a disk
+   source run, `cb_corpus --corpus company` (exit 2, same check). A
+   `company-e5b-v2` that already exists as one unnamed vector is refused before
+   any write. `central-bank-e5b-v1` is unchanged.
+3. **Three more `extra` keys are dropped from payloads by default**:
+   `sources`, `sections_path`, `markdown_path` (the company Markdown filings'
+   inventory and paths; `DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS`). No
+   central-bank row carries them. A `.env` that sets that variable explicitly
+   keeps its own list: add the three keys there. `sync-metadata
+   --include-links` now also removes them from points that carry them.
+4. **Three more keys are reserved by the engine**: `context`, `section` and
+   `section_kind` (`rag_engine.schema.RESERVED_KEYS`; the engine writes them
+   on section points). A central-bank row whose `extra` carries one of them
+   used to have it copied into its payload; it is now left out of the payload
+   and counted, like any reserved key (the run summary warns,
+   `totals.payload_keys_dropped`; see "Reserved payload keys" above). The
+   outcome and the exit code do not change.
+
+Before deploying the bump, check on the vault that no central-bank row
+carries a key of points 3 or 4 (expect `0`):
+
+```sql
+SELECT count(*) FROM documents
+WHERE corpus = 'central-bank'
+  AND extra ?| array['context','section','section_kind',
+                     'sources','sections_path','markdown_path'];
+```
+
+A non-zero count means those rows' points would lose the key on
+re-ingestion: decide before deploying whether that is wanted.
+
+New settings, all optional (README configuration table): the coverage gate of
+`embed` (`DATA_ORCHESTRATOR_COVERAGE_MAX_MISSING_LINES`, default `0`;
+`DATA_ORCHESTRATOR_COVERAGE_CHECK_DIGIT_LINES`, default `true`) and
+`DATA_ORCHESTRATOR_KEEP_SPOOL` (default `false`); an invalid value stops
+every run with exit 2, as the other settings do. `RAG_ENGINE_SPARSE_AVG_LEN`
+must be set from the pilot's measured corpus mean before the big company run.
+A repeated exhibit section (`EX-10#2`, company-corpus's name for the second
+`EX-10` of a filing) is now skipped as its type is
+(`DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES`).

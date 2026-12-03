@@ -683,7 +683,8 @@ def test_the_links_are_owned_only_on_request():
     assert set(keys) == set(sm.OWNED_KEYS) | {"document_url", "source_url", "mime_type",
                                               "html_path", "alt_urls",
                                               "alt_source_urls", "local_path", "pdf_path",
-                                              "text_path", "primary_path", "submission_path"}
+                                              "text_path", "primary_path", "submission_path",
+                                              "sources", "sections_path", "markdown_path"}
     assert len(keys) == len(set(keys))
 
 
@@ -891,3 +892,100 @@ def test_the_ledger_joins_its_documents_on_the_corpus_and_the_doc_id():
     sm.ledger_rows(conn, CORPUS, COLLECTION)
     sql = [s for s, _p in conn.executed if "FROM rag_ingestions r" in s][0]
     assert "LEFT JOIN documents d ON d.corpus = r.corpus AND d.doc_id = r.doc_id" in sql
+
+
+# ---------------------------------------------------------------------------
+# The company route's collection (hybrid layout) has the company indexes
+# (rag_engine.store.COMPANY_INDEXES); the central-bank call is unchanged.
+# ---------------------------------------------------------------------------
+def test_cli_create_indexes_of_the_company_route_are_the_company_ones(cli_env, capsys,
+                                                                      monkeypatch):
+    from rag_engine.store import COMPANY_INDEXES
+
+    store, _conn = cli_env
+    calls = []
+    monkeypatch.setattr(store, "ensure_payload_indexes",
+                        lambda c, indexes=None: calls.append((c, indexes)) or ["section"])
+    assert cli.main(["sync-metadata", "--corpus", "company", "--create-indexes"]) == 0
+    assert calls == [("company-e5b-v2", COMPANY_INDEXES)]
+    assert "Payload indexes created on 'company-e5b-v2': section" in capsys.readouterr().out
+
+
+def test_run_sync_reads_and_creates_the_indexes_it_is_given(tmp_path):
+    from rag_engine.store import COMPANY_INDEXES
+
+    calls = []
+
+    class Recording(QdrantStore):
+        def ensure_payload_indexes(self, collection, indexes=None):
+            calls.append((collection, indexes))
+            return ["section"]
+
+    store = Recording(client=QdrantClient(":memory:"), settings=Settings())
+    store.ensure_collection(COLLECTION, 4)
+    stats, _ = run(LedgerConn([]), store, tmp_path, write=True, indexes=COMPANY_INDEXES)
+    assert "accepted_at" in stats.indexes_missing and "corpus" not in stats.indexes_missing
+    assert calls == [(COLLECTION, COMPANY_INDEXES)]
+
+
+# ---------------------------------------------------------------------------
+# The index list follows the collection actually targeted, not the corpus:
+# a collection of named vectors (the hybrid layout) has the company indexes,
+# one unnamed vector the engine's default list (None); a collection that does
+# not exist yet takes the route's list.
+# ---------------------------------------------------------------------------
+def test_collection_indexes_follow_the_collection_s_vectors():
+    from rag_engine.store import COMPANY_INDEXES
+
+    from data_orchestrator.routing import ROUTING
+
+    layout = ROUTING["company"].layout
+    store = make_store()                                   # COLLECTION: one unnamed vector
+    store.ensure_collection("hybrid", 4, layout=layout)
+    assert sm.collection_indexes(store, COLLECTION, layout) is None
+    assert sm.collection_indexes(store, COLLECTION, None) is None
+    assert sm.collection_indexes(store, "hybrid", None) == COMPANY_INDEXES
+    assert sm.collection_indexes(store, "hybrid", layout) == COMPANY_INDEXES
+    assert sm.collection_indexes(store, "absent", layout) == COMPANY_INDEXES
+    assert sm.collection_indexes(store, "absent", None) is None
+
+
+def test_cli_create_indexes_on_a_single_vector_collection_of_the_company_corpus(
+        cli_env, monkeypatch):
+    """``--corpus company --collection <the legacy single-vector one>`` creates
+    the engine's default list with the call as it always was, never
+    COMPANY_INDEXES."""
+    store, _conn = cli_env
+    calls = []
+    monkeypatch.setattr(store, "ensure_payload_indexes",
+                        lambda c, *a, **k: calls.append((c, a, k)) or [])
+    assert cli.main(["sync-metadata", "--corpus", "company", "--collection", COLLECTION,
+                     "--create-indexes"]) == 0
+    assert calls == [(COLLECTION, (), {})]
+
+
+def test_cli_dry_run_on_a_single_vector_collection_reports_the_default_indexes(
+        cli_env, capsys, monkeypatch):
+    from rag_engine.schema import PAYLOAD_INDEXES
+
+    monkeypatch.setattr(sm, "ledger_rows", lambda *a, **k: [])  # the fake ledger is central-bank's
+    assert cli.main(["sync-metadata", "--corpus", "company", "--collection", COLLECTION]) == 0
+    out = capsys.readouterr().out
+    line = next(ln for ln in out.splitlines() if "payload indexes missing" in ln)
+    missing = line.split("missing: ")[1].split(" (")[0].split(", ")
+    assert missing == [f for f, _kind in PAYLOAD_INDEXES]  # c-test has no index
+
+
+def test_cli_create_indexes_on_a_hybrid_collection_named_under_central_bank(
+        cli_env, monkeypatch):
+    from rag_engine.store import COMPANY_INDEXES
+
+    from data_orchestrator.routing import ROUTING
+
+    store, _conn = cli_env
+    store.ensure_collection("hybrid", 4, layout=ROUTING["company"].layout)
+    calls = []
+    monkeypatch.setattr(store, "ensure_payload_indexes",
+                        lambda c, indexes=None: calls.append((c, indexes)) or [])
+    assert cli.main(["sync-metadata", "--collection", "hybrid", "--create-indexes"]) == 0
+    assert calls == [("hybrid", COMPANY_INDEXES)]

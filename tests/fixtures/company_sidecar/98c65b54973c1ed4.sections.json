@@ -1,0 +1,261 @@
+{
+  "schema": 1,
+  "title": "ORACLE CORP 10-K for the period ended 2023-05-31, filed 2023-06-20",
+  "form": "10-K",
+  "sections": [
+    {
+      "name": "Other",
+      "kind": "other",
+      "start": 0,
+      "end": 16625,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 1",
+      "kind": "item",
+      "start": 16625,
+      "end": 81642,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 1A",
+      "kind": "item",
+      "start": 81642,
+      "end": 156642,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 1B",
+      "kind": "item",
+      "start": 156642,
+      "end": 156811,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 2",
+      "kind": "item",
+      "start": 156811,
+      "end": 157812,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 3",
+      "kind": "item",
+      "start": 157812,
+      "end": 158153,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 4",
+      "kind": "item",
+      "start": 158153,
+      "end": 158338,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 5",
+      "kind": "item",
+      "start": 158338,
+      "end": 162841,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 6",
+      "kind": "item",
+      "start": 162841,
+      "end": 162987,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 7",
+      "kind": "item",
+      "start": 162987,
+      "end": 259655,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 7A",
+      "kind": "item",
+      "start": 259655,
+      "end": 265629,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 8",
+      "kind": "item",
+      "start": 265629,
+      "end": 265789,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 9",
+      "kind": "item",
+      "start": 265789,
+      "end": 265890,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 9A",
+      "kind": "item",
+      "start": 265890,
+      "end": 271240,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 9B",
+      "kind": "item",
+      "start": 271240,
+      "end": 271411,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 10",
+      "kind": "item",
+      "start": 271411,
+      "end": 271985,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 11",
+      "kind": "item",
+      "start": 271985,
+      "end": 272162,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 12",
+      "kind": "item",
+      "start": 272162,
+      "end": 272411,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 13",
+      "kind": "item",
+      "start": 272411,
+      "end": 272639,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 14",
+      "kind": "item",
+      "start": 272639,
+      "end": 272967,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 15",
+      "kind": "item",
+      "start": 272967,
+      "end": 467092,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "Item 16",
+      "kind": "item",
+      "start": 467092,
+      "end": 489003,
+      "source": "orcl-20230531.htm"
+    },
+    {
+      "name": "EX-21.01",
+      "kind": "exhibit",
+      "start": 489003,
+      "end": 490307,
+      "source": "orcl-ex21_01.htm"
+    },
+    {
+      "name": "EX-23.01",
+      "kind": "exhibit",
+      "start": 490307,
+      "end": 491698,
+      "source": "orcl-ex23_01.htm"
+    },
+    {
+      "name": "EX-31.01",
+      "kind": "exhibit",
+      "start": 491698,
+      "end": 495225,
+      "source": "orcl-ex31_01.htm"
+    },
+    {
+      "name": "EX-32.01",
+      "kind": "exhibit",
+      "start": 495225,
+      "end": 496724,
+      "source": "orcl-ex32_01.htm"
+    },
+    {
+      "name": "EX-99.2",
+      "kind": "exhibit",
+      "start": 496724,
+      "end": 508443,
+      "source": "orcl-ex99_2.htm"
+    }
+  ],
+  "sources": [
+    {
+      "name": "orcl-20230531.htm",
+      "type": "10-K",
+      "description": "10-K",
+      "url": "https://www.sec.gov/Archives/edgar/data/1341439/000095017023028914/orcl-20230531.htm",
+      "sha256": "cf323215f0d3611a065e4f86ecf1ddf64cc1829d1d5d27ad9b5f8d5d609ff0fc",
+      "bytes": 7325103
+    },
+    {
+      "name": "orcl-ex21_01.htm",
+      "type": "EX-21.01",
+      "description": "EX-21.01",
+      "url": "https://www.sec.gov/Archives/edgar/data/1341439/000095017023028914/orcl-ex21_01.htm",
+      "sha256": "dadeb97936f81bdbde19c94e82934c2eeca437a332b3b5c4ef00d1c32e4fca4c",
+      "bytes": 58012
+    },
+    {
+      "name": "orcl-ex23_01.htm",
+      "type": "EX-23.01",
+      "description": "EX-23.01",
+      "url": "https://www.sec.gov/Archives/edgar/data/1341439/000095017023028914/orcl-ex23_01.htm",
+      "sha256": "f104c920d7690815caa004c71d26343c5a6e259616cf08afb5c5628f61ac3ad8",
+      "bytes": 9229
+    },
+    {
+      "name": "orcl-ex31_01.htm",
+      "type": "EX-31.01",
+      "description": "EX-31.01",
+      "url": "https://www.sec.gov/Archives/edgar/data/1341439/000095017023028914/orcl-ex31_01.htm",
+      "sha256": "3d6ef6eb33fe339e2b85380482bc182544bbaf7578b543f4a66da299450bac88",
+      "bytes": 19123
+    },
+    {
+      "name": "orcl-ex32_01.htm",
+      "type": "EX-32.01",
+      "description": "EX-32.01",
+      "url": "https://www.sec.gov/Archives/edgar/data/1341439/000095017023028914/orcl-ex32_01.htm",
+      "sha256": "09fce06f3174876eca4f8094051d80dadd3099924e825439b6f3ef3b3ee8ab4b",
+      "bytes": 12330
+    },
+    {
+      "name": "orcl-ex99_2.htm",
+      "type": "EX-99.2",
+      "description": "EX-99.2",
+      "url": "https://www.sec.gov/Archives/edgar/data/1341439/000095017023028914/orcl-ex99_2.htm",
+      "sha256": "fc2e49ee4b73f661fcaeed19f13b38771cf4a9db6477ceaac9c80cde7fdd15fa",
+      "bytes": 120841
+    }
+  ],
+  "conversion": {
+    "package_version": "0.6.0",
+    "min_word_ratio": 0.98,
+    "ratios": {
+      "orcl-20230531.htm": 0.9999686230212893,
+      "orcl-ex21_01.htm": 1.0,
+      "orcl-ex23_01.htm": 1.0,
+      "orcl-ex31_01.htm": 1.0,
+      "orcl-ex32_01.htm": 1.0,
+      "orcl-ex99_2.htm": 1.0
+    },
+    "missing_words_tolerance": 20,
+    "max_replacement_chars": 0
+  },
+  "accepted_at": "2023-06-20T16:06:29-04:00"
+}

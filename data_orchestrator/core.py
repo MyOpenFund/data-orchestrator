@@ -36,8 +36,10 @@ from typing import Callable, Iterable, Mapping, Optional
 
 from rag_engine.config import ConfigError, Settings
 from rag_engine.ingest import ingest_document
-from rag_engine.schema import DERIVED_KEYS, RESERVED_KEYS
-from rag_engine.store import CollectionMismatchError, QdrantAuthError, QdrantStore
+from rag_engine.schema import DERIVED_KEYS, PAYLOAD_INDEXES, RESERVED_KEYS
+from rag_engine.store import (
+    COMPANY_INDEXES, CollectionLayout, CollectionMismatchError, QdrantAuthError, QdrantStore,
+)
 
 from .routing import (
     DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIM_ENV, ENGINE_DIM_ENV, embedding_model_name,
@@ -46,9 +48,11 @@ from .routing import (
 # ---------------------------------------------------------------------------
 # Engine settings and the defaults of a run
 # ---------------------------------------------------------------------------
-# The embedding backend of an ingestion run: the one pyproject.toml installs
-# (rag-engine's ``torch`` extra). The engine also knows ``onnx``, for search
-# services; its runtime is not a dependency of this package.
+# The embedding backend of an ingestion run: rag-engine's ``torch`` extra
+# (sentence-transformers), which every collection's passages are embedded
+# with. The engine's ``onnx`` extra is installed too, for fastembed's BM25
+# sparse encoder of the company stages (``stages.py``); its dense ``onnx``
+# backend embeds queries in search services, never passages here.
 ENGINE_BACKEND_ENV = "RAG_ENGINE_BACKEND"
 INGEST_BACKEND = "torch"
 
@@ -69,8 +73,8 @@ def engine_settings(environ: Mapping[str, str] | None = None) -> Settings:
       dimension: one of the two variables is then required.
 
     The backend must be ``torch`` (``RAG_ENGINE_BACKEND`` unset, or ``torch``):
-    it is the one this package installs. ``onnx``, the engine's other backend,
-    is refused here rather than by an ``ImportError`` once a run has started.
+    passages are embedded with it, as in every collection already written.
+    ``onnx``, the engine's backend for search queries, is refused here.
 
     Raises ``rag_engine.config.ConfigError`` (a ``ValueError``) naming the
     variable on an invalid value. A dimension that is not the loaded model's
@@ -118,6 +122,45 @@ def build_embedder(settings: Settings):
     return make_embedder(settings)
 
 
+def payload_indexes(layout: CollectionLayout | None) -> tuple[tuple[str, str], ...]:
+    """The payload indexes of a collection of ``layout``: the engine's
+    default list (``rag_engine.schema.PAYLOAD_INDEXES``) for one unnamed
+    vector, the company list (``rag_engine.store.COMPANY_INDEXES``, complete
+    on its own: ``doc_id`` and ``date`` included) for a hybrid layout."""
+    return PAYLOAD_INDEXES if layout is None else COMPANY_INDEXES
+
+
+def prepare_collection(store: QdrantStore, collection: str, dim: int, *,
+                       layout: CollectionLayout | None = None) -> list[str]:
+    """Create ``collection`` or check it, before anything is written to it.
+
+    ``layout`` is the route's (``routing.CorpusRoute.layout``):
+
+    - ``None``: ``store.ensure_collection(collection, dim)``, the call every
+      single-vector run has always made (one unnamed cosine vector of ``dim``);
+      no payload index is created. Returns ``[]``.
+    - a ``CollectionLayout``: ``store.ensure_collection(collection, dim,
+      layout=layout)`` (the hybrid collection, created or checked: named dense
+      and sparse vectors, quantisation, on-disk settings), then
+      ``store.ensure_payload_indexes(collection, payload_indexes(layout))``.
+      Returns the indexes created now.
+
+    A collection that is not what ``layout`` asks for (a single-vector
+    collection checked with a layout, a hybrid one checked without, another
+    dimension, an index of another kind) raises ``CollectionMismatchError``
+    with ``": use another --collection"`` appended, before any point or
+    index is written.
+    """
+    try:
+        if layout is None:
+            store.ensure_collection(collection, dim)
+            return []
+        store.ensure_collection(collection, dim, layout=layout)
+        return store.ensure_payload_indexes(collection, payload_indexes(layout))
+    except CollectionMismatchError as exc:
+        raise CollectionMismatchError(f"{exc}: use another --collection") from exc
+
+
 def _check_batch_size(batch_size: int | None) -> None:
     """``None`` leaves the store's batch size (``RAG_ENGINE_BATCH_SIZE``); an
     explicit value must be an integer >= 1. Checked once before a run: inside
@@ -139,8 +182,9 @@ def split_reserved_keys(metadata: Mapping, doc_id: str | None = None) -> tuple[d
     names of the keys left out.
 
     The engine refuses metadata that sets ``filename``, ``chunk_number``,
-    ``ingestion_date``, ``text`` or ``page``, or a ``doc_id`` other than the
-    document's (``rag_engine.schema.RESERVED_KEYS``), and metadata that sets
+    ``ingestion_date``, ``text``, ``page``, ``context``, ``section`` or
+    ``section_kind`` (the last three since rag-engine 0.3.0), or a ``doc_id``
+    other than the document's (``rag_engine.schema.RESERVED_KEYS``), and metadata that sets
     ``date_start`` or ``date_end``, the interval it derives from ``date`` and
     ``date_precision`` (``rag_engine.schema.DERIVED_KEYS``). A source that
     copies free-form metadata it does not own (the vault's ``extra``, another
@@ -357,6 +401,7 @@ def run_ingest(
     on_target: Optional[Callable[[object, object], None]] = None,
     settings: Settings | None = None,
     guard: Optional[Callable[[], None]] = None,
+    layout: CollectionLayout | None = None,
 ) -> IngestStats:
     """Ingest a stream of items into ``collection``.
 
@@ -397,7 +442,20 @@ def run_ingest(
     constructed and before any collection work, with the store's ``host`` and
     ``port`` attributes (``None`` when it has none): the Qdrant the run really
     writes to.
+
+    ``layout`` is the collection's (the corpus route's,
+    ``routing.CorpusRoute.layout``). This per-document path writes one
+    unnamed vector per point (``rag_engine.ingest.ingest_document``), so only
+    ``None`` is accepted: a hybrid layout (the company route's
+    ``company-e5b-v2``) raises ``ValueError`` before the store, the embedder
+    or the collection are touched. That collection is written by the plan /
+    embed / load stages, which call :func:`prepare_collection` with it.
     """
+    if layout is not None:
+        raise ValueError(
+            f"collection {collection!r} has a hybrid layout (named dense and sparse "
+            "vectors): the per-document ingestion writes single-vector points and "
+            "cannot fill it; it is written by the plan / embed / load stages")
     stats = IngestStats()
     _check_batch_size(batch_size)
     if settings is None:
@@ -412,10 +470,7 @@ def run_ingest(
     try:
         # Inside the try/finally that releases an owned embedder: a raising
         # ensure_collection must not leak it.
-        try:
-            store.ensure_collection(collection, embedder.dim)
-        except CollectionMismatchError as exc:
-            raise CollectionMismatchError(f"{exc}: use another --collection") from exc
+        prepare_collection(store, collection, embedder.dim)
         for item in items:
             stats.docs_seen += 1
 

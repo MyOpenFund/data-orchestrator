@@ -1,6 +1,9 @@
 """The vault's identity (corpus, doc_id), against a real Postgres at the
 schema of vault 12ffd11 (documents contract 1.0.0): two corpora may both
 have a doc_id, and every read and write of this repo tells them apart."""
+import json
+import os
+
 import psycopg2
 import pytest
 
@@ -85,49 +88,184 @@ def test_a_vault_before_the_contract_stops_the_run_with_its_reason(clean_pg):
     conn.close()
 
 
-def test_the_company_corpus_is_ingested_from_the_vault(clean_state, qdrant_addr, tmp_path,
-                                                       monkeypatch):
-    """``vault --corpus company``: a company row in contract form (golden SEC
-    10-K, its rendered file under COMPANY_CORPUS_ROOT), next to a central-bank
-    row with the same doc_id; the points carry the contract's columns."""
-    from qdrant_client import QdrantClient
+E5 = "intfloat/multilingual-e5-base"
+FILED_ACCEPTED = "2024-11-01T06:01:36-04:00"
+EX21_URL = ("https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/"
+            "aapl-20240928_ex21.htm")
+# A 10-K in company-corpus 0.6.0 form: the Markdown and its sections sidecar (the shape of
+# tests/fixtures/company_sidecar), the exhibit cut from its own EDGAR document.
+FILING_PARTS = (
+    ("Item 1", "item", "aapl-20240928.htm",
+     ("# Item 1. Business\n\nThe Company designs, manufactures and markets smartphones, "
+      "personal computers, tablets, wearables and accessories, and sells a variety of related "
+      "services.\n\n")),
+    ("Item 7", "item", "aapl-20240928.htm",
+     ("# Item 7. Management's Discussion and Analysis\n\nTotal net sales increased 2 % "
+      "during 2024 compared to 2023, driven by higher net sales of Services.\n\n")),
+    ("EX-21.1", "exhibit", "aapl-20240928_ex21.htm",
+     ("# EX-21.1 — Subsidiaries of the Registrant\n\nApple Operations International "
+      "Limited, Ireland; Apple Sales International Limited, Ireland; Braeburn Capital, Inc., "
+      "Nevada.\n")),
+)
+
+
+@pytest.fixture()
+def company_filing(clean_state, qdrant_addr, tmp_path, monkeypatch):
+    """The golden SEC 10-K as a company-corpus 0.6.0 row (Markdown + sections sidecar under
+    COMPANY_CORPUS_ROOT) next to a central-bank row with the same doc_id; the CLI's
+    environment points at the test Postgres and Qdrant, and its model is e5 (the company
+    collection's)."""
     from vault_contract import golden
 
-    from data_orchestrator import cli
     from data_orchestrator.payload import manifest_row_to_vault_row
-    from data_orchestrator.routing import collection_name
 
-    from .conftest import write_text_pdf
-
-    import json
-
-    case = golden.accepted()["sec_10k"]
-    row = manifest_row_to_vault_row(case["row"], "company")
+    case = golden.accepted()["sec_10k"]["row"]
+    doc_id = case["doc_id"]
+    folder = "raw/0000320193/A1/2024"
+    manifest = {**case, "mime_type": "text/markdown", "local_path": f"{folder}/{doc_id}.md",
+                "sections_path": f"{folder}/{doc_id}.sections.json",
+                "markdown_path": f"{folder}/{doc_id}.md", "accepted_at": FILED_ACCEPTED,
+                "sources": [{"name": "aapl-20240928.htm", "type": "10-K",
+                             "url": case["document_url"]},
+                            {"name": "aapl-20240928_ex21.htm", "type": "EX-21.1",
+                             "url": EX21_URL}]}
+    row = manifest_row_to_vault_row(manifest, "company")
     row["extra"] = json.dumps(row["extra"])
-    doc_id = row["doc_id"]
     insert_documents(clean_state, [row, {"doc_id": doc_id, "corpus": "central-bank",
                                          "local_path": "raw/x.pdf"}])
+
     root = tmp_path / "company-data"
-    write_text_pdf(root / row["local_path"])
+    (root / folder).mkdir(parents=True)
+    sections, start = [], 0
+    for name, kind, source, text in FILING_PARTS:
+        sections.append({"name": name, "kind": kind, "start": start,
+                         "end": start + len(text), "source": source})
+        start += len(text)
+    (root / manifest["local_path"]).write_text("".join(t for *_, t in FILING_PARTS),
+                                               encoding="utf-8", newline="")
+    (root / manifest["sections_path"]).write_text(json.dumps({
+        "schema": 1, "title": "Apple Inc. 10-K for the period ended 2024-09-28, filed "
+        "2024-11-01", "form": "10-K", "sections": sections,
+        "sources": manifest["sources"]}), encoding="utf-8")
+
     monkeypatch.setenv("DATABASE_URL", clean_state)
     monkeypatch.setenv("COMPANY_CORPUS_ROOT", str(root))
     monkeypatch.setenv("QDRANT_HOST", qdrant_addr[0])
     monkeypatch.setenv("QDRANT_PORT", str(qdrant_addr[1]))
-    assert cli.main(["vault", "--corpus", "company"]) == 0
-    with psycopg2.connect(clean_state) as conn, conn.cursor() as cur:
-        cur.execute("SELECT corpus, doc_id, collection FROM rag_ingestions")
-        assert cur.fetchall() == [("company", doc_id, collection_name("company"))]
-    points, _ = QdrantClient(host=qdrant_addr[0], port=qdrant_addr[1]).scroll(
-        collection_name("company"), limit=100, with_payload=True)
-    assert points
+    monkeypatch.setenv("DATA_ORCHESTRATOR_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("DATA_ORCHESTRATOR_EMBEDDING_MODEL", E5)
+    monkeypatch.delenv("DATA_ORCHESTRATOR_EMBEDDING_DIM")
+    return {"doc_id": doc_id, "case": case, "pg": clean_state,
+            "central_bank": _central_bank_row(clean_state, doc_id)}
+
+
+def _central_bank_row(pg_url, doc_id):
+    with psycopg2.connect(pg_url) as conn, conn.cursor() as cur:
+        cur.execute("SELECT * FROM documents WHERE corpus = 'central-bank' AND doc_id = %s",
+                    (doc_id,))
+        return cur.fetchall()
+
+
+def _store(qdrant_addr):
+    from rag_engine.store import QdrantStore
+
+    return QdrantStore(host=qdrant_addr[0], port=qdrant_addr[1], https=False)
+
+
+def _ledger_rows(pg_url):
+    with psycopg2.connect(pg_url) as conn, conn.cursor() as cur:
+        cur.execute("SELECT corpus, doc_id, collection, embedding_model, embedding_version "
+                    "FROM rag_ingestions")
+        return cur.fetchall()
+
+
+def test_vault_company_is_refused_before_any_write(company_filing, qdrant_addr, capsys):
+    """``vault --corpus company``: the per-document path writes single-vector points and
+    cannot fill the hybrid company collection, so it exits 2 before any write: no
+    rag_ingestions row, no collection, and it names the stages."""
+    from qdrant_client import QdrantClient
+
+    from data_orchestrator import cli
+
+    assert cli.main(["vault", "--corpus", "company"]) == 2
+    assert "plan, then embed, then load" in capsys.readouterr().err
+    assert _ledger_rows(company_filing["pg"]) == []
+    client = QdrantClient(host=qdrant_addr[0], port=qdrant_addr[1])
+    assert client.get_collections().collections == []
+    assert _central_bank_row(company_filing["pg"], company_filing["doc_id"]) \
+        == company_filing["central_bank"]
+
+
+def test_the_company_corpus_is_ingested_by_the_stages(company_filing, qdrant_addr, tmp_path,
+                                                      monkeypatch):
+    """plan -> embed -> load (the CLI, the engine's fake dense embedder at e5's pinned
+    revision, the real BM25 encoder and e5 tokenizer) against the real Postgres and Qdrant:
+    the ledger row records the full embedding_version, the points carry the contract's
+    payload and each section's own source_url, and the central-bank row with the same doc_id
+    is untouched."""
+    cache = (os.environ.get("DATA_ORCHESTRATOR_IT_MODEL_CACHE") or "").strip()
+    if not cache:
+        pytest.skip("DATA_ORCHESTRATOR_IT_MODEL_CACHE is not set")
+    pytest.importorskip("fastembed")
+    from qdrant_client import QdrantClient
+    from rag_engine.chunking import load_tokenizer
+    from rag_engine.config import Settings
+    from rag_engine.embedding import FakeEmbedder, ModelSpec
+    from rag_engine.sparse import FastembedBm25
+
+    from data_orchestrator import cli, stages
+    from data_orchestrator.routing import collection_name
+
+    monkeypatch.setenv("RAG_ENGINE_MODEL_CACHE", cache)
+
+    def fake_dense_tools(settings):
+        embedder = FakeEmbedder(ModelSpec(name=E5, dim=768, passage_prefix="passage: ",
+                                          query_prefix="query: "))
+        embedder.model_revision = stages.dense_model_revision(E5)
+        return (embedder, FastembedBm25.from_settings(settings),
+                load_tokenizer(stages.model_cache_dir(settings), settings.model_name))
+
+    monkeypatch.setattr(cli, "_embed_tools", fake_dense_tools)
+    doc_id, pg = company_filing["doc_id"], company_filing["pg"]
+    work, spool = tmp_path / "work.jsonl", tmp_path / "spool"
+    assert cli.main(["plan", "--corpus", "company", "--out", str(work)]) == 0
+    assert [json.loads(line)["doc_id"] for line in work.read_text().splitlines()] == [doc_id]
+    assert cli.main(["embed", "--corpus", "company", "--work", str(work),
+                     "--spool", str(spool)]) == 0
+    assert cli.main(["load", "--corpus", "company", "--work", str(work),
+                     "--spool", str(spool)]) == 0
+
+    collection = collection_name("company")
+    assert collection == "company-e5b-v2"
+    client = QdrantClient(host=qdrant_addr[0], port=qdrant_addr[1])
+    identity = stages.recorded_identity(_store(qdrant_addr), collection)
+    assert identity == stages.settings_identity(Settings(model_name=E5, model_dim=768))
+    version = stages.embedding_version(identity)
+    assert version.startswith("e5-prefixes-v1+chunking-") and "+Qdrant/bm25@" in version
+    assert _ledger_rows(pg) == [("company", doc_id, collection, E5, version)]
+
+    points, _ = client.scroll(collection, limit=100, with_payload=True)
+    case = company_filing["case"]
+    # Each section cites its own EDGAR document: the exhibit its own, not the 10-K's.
+    source_urls = {"Item 1": case["document_url"], "Item 7": case["document_url"],
+                   "EX-21.1": EX21_URL}
+    assert {p.payload["section"] for p in points} == set(source_urls)
     for point in points:
         payload = point.payload
-        assert payload["corpus"] == "company" and payload["doc_type"] == "A1"
+        assert (payload["corpus"], payload["doc_id"], payload["doc_type"]) \
+            == ("company", doc_id, "A1")
         assert (payload["entity_scheme"], payload["entity_value"]) == ("cik", "0000320193")
         assert (payload["date_precision"], payload["date_kind"]) == ("day", "publication")
         assert payload["date_start"] == "2024-11-01T00:00:00Z"
+        assert payload["accepted_at"] == FILED_ACCEPTED
         assert payload["accession"] == "0000320193-24-000123"
-        assert not {"local_path", "pdf_path", "text_path", "primary_path"} & set(payload)
+        assert payload["section_kind"] == ("exhibit" if payload["section"] == "EX-21.1"
+                                           else "item")
+        assert payload["source_url"] == source_urls[payload["section"]]
+        assert payload["document_url"] == case["document_url"]
+        assert not {"local_path", "pdf_path", "text_path", "primary_path", "sections_path",
+                    "markdown_path", "sources"} & set(payload)
+    assert _central_bank_row(pg, doc_id) == company_filing["central_bank"]
 
 
 def test_the_preflight_reads_the_real_catalog(clean_pg):

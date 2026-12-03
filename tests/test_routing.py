@@ -181,3 +181,105 @@ def test_a_symbolic_link_inside_the_root_and_a_linked_root_are_followed(monkeypa
     linked_root.symlink_to(real)
     monkeypatch.setenv("COMPANY_CORPUS_ROOT", str(linked_root))
     assert routing.resolve_local_path("company", "raw/b/x.pdf") == linked_root / "raw" / "b" / "x.pdf"
+
+
+# ---------------------------------------------------------------------------
+# Company filings: the hybrid collection company-e5b-v2 (Chantier 2)
+# ---------------------------------------------------------------------------
+SKIP_ENV = "DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES"
+
+
+def test_company_collection_is_v2(monkeypatch):
+    from rag_engine.store import CollectionLayout
+
+    monkeypatch.delenv("DATA_ORCHESTRATOR_EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("RAG_ENGINE_MODEL", raising=False)
+    route = routing.ROUTING["company"]
+    assert route.collection_version == 2
+    assert route.layout == CollectionLayout()
+    assert route.section_doc_types == ("A1",)
+    assert routing.collection_name("company") == "company-e5b-v2"
+    # the route's version follows the model tag like any collection name
+    assert routing.collection_name("company", model_name="org/Other") == "company-other-v2"
+
+
+def test_central_bank_unchanged(monkeypatch):
+    """Production: the central-bank route, its collection and its defaults
+    stay exactly what they were before the company route moved to v2."""
+    monkeypatch.delenv("DATA_ORCHESTRATOR_EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("RAG_ENGINE_MODEL", raising=False)
+    route = routing.ROUTING["central-bank"]
+    assert route == routing.CorpusRoute(corpus="central-bank", root_env_key="CB_CORPUS_ROOT")
+    assert (route.collection_version, route.layout, route.section_doc_types) == (1, None, ())
+    assert routing.collection_name("central-bank") == "central-bank-e5b-v1"
+
+
+def test_an_explicit_version_wins_over_the_route_and_an_unknown_corpus_is_v1():
+    model = "intfloat/multilingual-e5-base"
+    assert routing.collection_name("company", model_name=model, version=1) == "company-e5b-v1"
+    assert routing.collection_name("not-routed", model_name=model) == "not-routed-e5b-v1"
+
+
+@pytest.mark.parametrize("version", [0, -1, True, 1.0, "2"])
+def test_a_version_that_is_not_an_integer_from_one_is_refused(version):
+    with pytest.raises(ValueError, match="version"):
+        routing.collection_name("company", model_name="m", version=version)
+
+
+def test_the_default_skipped_exhibit_types(monkeypatch):
+    monkeypatch.delenv(SKIP_ENV, raising=False)
+    assert routing.DEFAULT_SKIPPED_EXHIBIT_TYPES == ("EX-31", "EX-32", "EX-10")
+    assert routing.skipped_exhibit_types() == ("EX-31", "EX-32", "EX-10")
+    assert routing.skipped_exhibit_types({}) == ("EX-31", "EX-32", "EX-10")
+
+
+@pytest.mark.parametrize("name,skipped", [
+    ("EX-10", True), ("EX-10.1", True), ("EX-10.2", True), ("EX-10.1.A", True),
+    ("EX-31.1", True), ("EX-32", True), ("ex-10.1", True), (" EX-10.1 ", True),
+    ("EX-101", False), ("EX-101.INS", False), ("EX-310", False), ("EX-1", False),
+    ("EX-13", False), ("EX-21", False), ("Item 7", False), ("", False), ("EX-10A", False),
+])
+def test_skip_exhibits_prefix_rule(name, skipped):
+    """A section is skipped when its name is an entry or starts with the entry
+    and a dot: EX-10.1 is an EX-10, EX-101 (XBRL) is not."""
+    types = routing.skipped_exhibit_types({})
+    assert routing.is_skipped_section(name, types) is skipped
+
+
+@pytest.mark.parametrize("name,skipped", [
+    ("EX-10#2", True), ("EX-10.1#2", True), ("EX-31.1#3", True), ("EX-32#12", True),
+    ("EX-101#2", False), ("EX-13#2", False), ("EX-10A#2", False),
+])
+def test_skip_exhibits_a_repeated_type_is_skipped_like_the_first(name, skipped):
+    """company-corpus names the n-th exhibit of a repeated type ``<TYPE>#<n>``
+    (``EX-10#2``, docs/FILINGS_MARKDOWN.md): it is skipped as its type is."""
+    types = routing.skipped_exhibit_types({})
+    assert routing.is_skipped_section(name, types) is skipped
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("", ("EX-31", "EX-32", "EX-10")),
+    ("   ", ("EX-31", "EX-32", "EX-10")),
+    ("none", ()),
+    (" None ", ()),
+    ("EX-99", ("EX-99",)),
+    (" ex-31 , ,EX-99,EX-31,, ", ("EX-31", "EX-99")),   # trimmed, upper-cased, blanks and repeats out
+    ("EX-10.1", ("EX-10.1",)),
+    ("EX-99.A,EX-3(I),EX-10.1.A,EX-99-1", ("EX-99.A", "EX-3(I)", "EX-10.1.A", "EX-99-1")),
+])
+def test_the_skipped_exhibit_types_setting(raw, expected):
+    assert routing.skipped_exhibit_types({SKIP_ENV: raw}) == expected
+
+
+@pytest.mark.parametrize("raw", [",", " , ,", "EX 10", "Item 7", "EX-", "EX-10.", "10",
+                                 "EX-10,EX-3 1", "EX-10;EX-31", "EX-*",
+                                 "EX-10-", "EX-10..1", "EX-10.-1", "EX-.1", "EX--10",
+                                 "EX-10.1-"])
+def test_the_skipped_exhibit_types_setting_refuses_what_is_no_exhibit_type(raw):
+    with pytest.raises(ValueError, match=SKIP_ENV):
+        routing.skipped_exhibit_types({SKIP_ENV: raw})
+
+
+def test_the_skipped_exhibit_types_are_read_from_the_process_environment(monkeypatch):
+    monkeypatch.setenv(SKIP_ENV, "EX-99")
+    assert routing.skipped_exhibit_types() == ("EX-99",)

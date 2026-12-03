@@ -60,7 +60,7 @@ from typing import Callable, Iterable, Mapping, Sequence
 
 from qdrant_client import models
 from rag_engine.schema import build_payload, date_fields
-from rag_engine.store import MissingIndexError, QdrantAuthError
+from rag_engine.store import COMPANY_INDEXES, MissingIndexError, QdrantAuthError
 
 from .payload import PAYLOAD_COLUMNS as _PAYLOAD_COLUMNS
 from .payload import dropped_extra_keys, row_to_payload
@@ -245,6 +245,32 @@ def _qdrant_error(exc: BaseException, collection: str) -> None:
                 f"index (strict mode, HTTP 400: {text.strip()[:300]})") from exc
 
 
+def collection_indexes(store, collection: str, layout) -> tuple[tuple[str, str], ...] | None:
+    """The payload indexes of ``collection`` as it exists, ``(field, kind)`` pairs.
+
+    The collection's own vectors decide, not the corpus: named vectors (the
+    hybrid layout) -> ``rag_engine.store.COMPANY_INDEXES``; one unnamed vector
+    -> ``None``, rag-engine's ``PAYLOAD_INDEXES`` with the call as it always
+    was. So ``--corpus company --collection company-e5b-v1`` (the legacy
+    single-vector collection) gets the default list, and a hybrid collection
+    named under any corpus the company one. A collection that does not exist
+    yet takes the list of ``layout`` (the route's: ``core.payload_indexes``).
+    Reads only.
+    """
+    from .core import payload_indexes
+
+    try:
+        if not store.client.collection_exists(collection_name=collection):
+            return None if layout is None else payload_indexes(layout)
+        vectors = store.client.get_collection(collection_name=collection).config.params.vectors
+    except Exception as exc:
+        _qdrant_error(exc, collection)
+        raise
+    if isinstance(vectors, Mapping) and vectors:
+        return COMPANY_INDEXES
+    return None
+
+
 def payload_schema(store, collection: str) -> dict:
     """The payload indexes of ``collection``: {field: kind}. A missing collection is a SyncError."""
     try:
@@ -358,6 +384,7 @@ def run_sync(
     on_progress: Callable[[SyncStats], None] | None = None,
     guard: Callable[[], None] | None = None,
     schema: Mapping | None = None,
+    indexes: Sequence[tuple[str, str]] | None = None,
 ) -> SyncStats:
     """Compare (and with ``write``, correct) the owned keys of every ledger document.
 
@@ -371,6 +398,11 @@ def run_sync(
 
     ``schema`` is the collection's :func:`payload_schema` when the caller has
     already read it (it is then not read again).
+
+    ``indexes`` are the collection's payload indexes, ``(field, kind)`` pairs
+    (:func:`collection_indexes`: a hybrid collection has
+    ``rag_engine.store.COMPANY_INDEXES``). ``None`` is
+    rag-engine's ``PAYLOAD_INDEXES``, read and created as before.
 
     ``guard()`` is called before each batch is read and before each document
     is written (the CLI checks there that the vault session still holds the
@@ -387,9 +419,11 @@ def run_sync(
 
     if schema is None:
         schema = payload_schema(store, collection)
-    stats.indexes_missing = [f for f, _kind in PAYLOAD_INDEXES if f not in schema]
+    wanted = PAYLOAD_INDEXES if indexes is None else indexes
+    stats.indexes_missing = [f for f, _kind in wanted if f not in schema]
     if write and create_indexes and stats.indexes_missing:
-        stats.indexes_created = store.ensure_payload_indexes(collection)
+        stats.indexes_created = (store.ensure_payload_indexes(collection) if indexes is None
+                                 else store.ensure_payload_indexes(collection, indexes))
 
     rows = ledger_rows(conn, corpus, collection, doc_ids=doc_ids, limit=limit)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
