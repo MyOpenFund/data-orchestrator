@@ -495,10 +495,8 @@ ingested again with the same chunking overwrites its points in place.
 ## rag-engine 0.3.0 and the company route v2 (2026-12)
 
 The pin moves to rag-engine 0.3.0 (the company filings work: hybrid collection
-layout, sparse BM25, section points, spool). For now the pin is the head of
-rag-engine PR #16 (branch `feat/company-filings-ingestion`), not yet merged,
-as `pyproject.toml` says; it moves to the merge commit once that PR is
-merged. Four things change for an existing installation:
+layout, sparse BM25, section points, spool): the pin is the merge commit of
+rag-engine PR #16 (`7474243`), the 0.3.0 release. Four things change for an existing installation:
 
 1. **The distribution is renamed** `rag-engine` → `myopenfund-rag-engine`
    (same import package, `rag_engine`). Installing the new pin over an
@@ -511,9 +509,9 @@ merged. Four things change for an existing installation:
    ```
 
    then install as usual and run `python tools/check_engine_pin.py`. The
-   engine keeps the version `0.3.0` while the pin moves between commits of
+   engine kept the version `0.3.0` while the pin moved between commits of
    PR #16, so `pip install -e .` does not replace an engine already
-   installed at an earlier commit (the pin check then fails): reinstall it
+   installed at one of those commits (the pin check then fails): reinstall it
    from the pinned line,
 
    ```bash
