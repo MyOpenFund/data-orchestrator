@@ -88,6 +88,40 @@ class FakeSparse:
         return self.encode_passages([text])[0]
 
 
+class FormulaSparse(FakeSparse):
+    """BM25 as fastembed computes it, on whitespace words (a term = a lower-cased word): each
+    distinct term weighs ``f (k + 1) / (f + k (1 - b + b |d| / avg_len))``. Records ``|d|`` of
+    every passage it encodes."""
+
+    def __init__(self, avg_len: float = 256.0, k: float = 1.2, b: float = 0.75):
+        super().__init__(avg_len)
+        self.k, self.b = k, b
+        self.lengths: list[int] = []
+
+    @property
+    def parameters(self) -> dict:
+        return {**super().parameters, "k": self.k, "b": self.b}
+
+    def vector(self, words):
+        counts: dict[int, int] = {}
+        for word in words:
+            index = sum(word.encode()) * 31 + len(word) + 7 * len(set(word))
+            counts[index] = counts.get(index, 0) + 1
+        norm = self.k * (1 - self.b + self.b * len(words) / self.avg_len)
+        indices = sorted(counts)
+        return models.SparseVector(indices=indices, values=[
+            counts[i] * (self.k + 1) / (counts[i] + norm) for i in indices])
+
+    def encode_passages(self, texts):
+        self.calls += 1
+        out = []
+        for text in texts:
+            words = text.lower().split()
+            self.lengths.append(len(words))
+            out.append(self.vector(words))
+        return out
+
+
 class MemoryLedger:
     """The ledger interface (``in``, ``len``, ``mark``) in memory, recording each mark."""
 
@@ -415,6 +449,49 @@ def test_an_exhibit_s_points_cite_its_own_document(corpus_root, spool_dir):
     assert by_section["EX-13"]["source_url"] == EX31_URL
     assert by_section["Item 1"]["source_url"] == PRIMARY_URL
     assert {p["document_url"] for p in points.payloads} == {PRIMARY_URL}
+
+
+@pytest.mark.parametrize("avg_len", [256.0, 80.0, 3.0])
+@pytest.mark.parametrize("words", [
+    [], ["revenue"], ["revenue", "revenue", "revenue"],
+    "the cloud revenue grew and the cloud margin grew too".split(),
+    [f"w{i % 37}" for i in range(450)],
+])
+def test_bm25_term_count_inverts_the_passage_weights(words, avg_len):
+    """|d| is read back exactly from a passage vector and the encoder's k, b and avg_len."""
+    sparse = FormulaSparse(avg_len=avg_len)
+    vector = sparse.vector(words)
+    assert stages.bm25_term_count(vector.indices, vector.values, sparse.parameters) == len(words)
+
+
+def test_bm25_term_count_is_unknown_when_length_is_not_weighted():
+    sparse = FormulaSparse(b=1.0)
+    vector = sparse.vector(["a", "b", "b"])
+    assert stages.bm25_term_count(vector.indices, vector.values, sparse.parameters) is None
+    assert stages.bm25_term_count([], [], None) is None
+
+
+def test_embed_measures_the_bm25_terms_per_chunk(corpus_root, spool_dir):
+    """The measure the pilot sets RAG_ENGINE_SPARSE_AVG_LEN from: the mean and median term
+    count of the chunks, read from the spools (those embedded now and those kept)."""
+    items = [_item(corpus_root, "d1"), _item(corpus_root, "d2", parts=PARTS[:2])]
+    sparse = FormulaSparse()
+    stats = _embed(items, corpus_root, spool_dir, sparse=sparse)
+    lengths = sorted(sparse.lengths)
+    assert stats.bm25_chunks == len(lengths) == stats.chunks
+    assert stats.bm25_terms_mean == pytest.approx(sum(lengths) / len(lengths))
+    mid = len(lengths) // 2
+    median = lengths[mid] if len(lengths) % 2 else (lengths[mid - 1] + lengths[mid]) / 2
+    assert stats.bm25_terms_median == median
+    again = _embed(items, corpus_root, spool_dir, sparse=FormulaSparse())
+    assert again.docs_skipped == 2
+    assert (again.bm25_chunks, again.bm25_terms_mean, again.bm25_terms_median) == (
+        stats.bm25_chunks, stats.bm25_terms_mean, stats.bm25_terms_median)
+
+
+def test_no_bm25_measure_without_chunks():
+    stats = stages.StageStats()
+    assert (stats.bm25_chunks, stats.bm25_terms_mean, stats.bm25_terms_median) == (0, None, None)
 
 
 def test_embed_without_vault_or_qdrant(monkeypatch, corpus_root, spool_dir):

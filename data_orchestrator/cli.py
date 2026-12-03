@@ -1496,6 +1496,10 @@ def _print_stage_summary(command: str, stats, elapsed: float | None = None) -> N
     print(f"  errors           : {stats.docs_failed}")
     print(f"  chunks           : {stats.chunks}")
     print(f"  coverage lines   : {stats.coverage_lines} checked, {stats.coverage_missing} missing")
+    if command == "embed" and stats.bm25_chunks:
+        print(f"  BM25 terms per chunk: mean {stats.bm25_terms_mean:.1f}, median "
+              f"{stats.bm25_terms_median:g} over {stats.bm25_chunks} chunk(s) (the corpus mean "
+              "the pilot sets RAG_ENGINE_SPARSE_AVG_LEN to)")
     if elapsed is not None:
         print(f"  time             : {elapsed:.1f}s")
     shown = 10
@@ -1513,7 +1517,8 @@ def _print_stage_summary(command: str, stats, elapsed: float | None = None) -> N
 
 
 def _stage_report(command: str, stats, started_at: str, *, corpus: str, ratio: float,
-                  collection: str | None = None, refused_plan: list | None = None) -> dict:
+                  collection: str | None = None, refused_plan: list | None = None,
+                  avg_len: float | None = None) -> dict:
     """The run report of a stage (the shape of :func:`_build_report`, issue #20).
 
     ``totals.docs_failed`` is the stage's own failures; the filings the coverage gate refused
@@ -1558,6 +1563,11 @@ def _stage_report(command: str, stats, started_at: str, *, corpus: str, ratio: f
     }
     if collection is not None:
         report["collection"] = collection
+    if command == "embed" and stats.bm25_chunks:
+        # The measure RAG_ENGINE_SPARSE_AVG_LEN is set from (README, the pilot), next to the
+        # avg_len the spools were encoded with.
+        report["bm25_terms"] = {"chunks": stats.bm25_chunks, "mean": stats.bm25_terms_mean,
+                                "median": stats.bm25_terms_median, "avg_len": avg_len}
     limit = policy.report_doc_ids()
     if stats.errors:
         report["failed_doc_ids"] = [doc_id for doc_id, _ in stats.errors[:limit]]
@@ -1690,7 +1700,7 @@ def _run_embed(args, route) -> int:
             on_progress=_stage_progress("embed", args.progress_every))
         _print_stage_summary("embed", stats, time.time() - t0)
         rep = _stage_report("embed", stats, started_at, corpus=args.corpus,
-                            ratio=args.degraded_ratio)
+                            ratio=args.degraded_ratio, avg_len=sparse.parameters["avg_len"])
     except stages.UnpinnedModelError as exc:   # configuration: before any filing, no report
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -1808,7 +1818,8 @@ def _run_pipeline(args, route, collection: str) -> int:
             _print_stage_summary(name, value)
             rep = _stage_report(name, value, stage_started[name], corpus=args.corpus,
                                 ratio=args.degraded_ratio,
-                                collection=collection if name == "load" else None)
+                                collection=collection if name == "load" else None,
+                                avg_len=identity.sparse_parameters["avg_len"])
         reports.append(rep)
         _write_vault_report(vault_mod, conn, rep)
         if nxt:

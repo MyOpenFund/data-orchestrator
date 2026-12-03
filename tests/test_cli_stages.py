@@ -13,7 +13,7 @@ from data_orchestrator import cli, core, stages
 from data_orchestrator.sources.vault import _SELECT_COLUMNS
 
 from .test_cli_args import _DispatchConn
-from .test_stages import PARTS, FakeSparse, FakeTokenizer, _filing, _row
+from .test_stages import PARTS, FakeSparse, FakeTokenizer, FormulaSparse, _filing, _row
 
 pytestmark = pytest.mark.filterwarnings(
     "ignore:Payload indexes have no effect in the local Qdrant:UserWarning")
@@ -49,7 +49,7 @@ def env(monkeypatch, tmp_path):
         built.append(settings)
         embedder = FakeEmbedder(SPEC)
         embedder.model_revision = e.revision   # what make_embedder requests for MODEL
-        return embedder, FakeSparse(), FakeTokenizer()
+        return embedder, FormulaSparse(), FakeTokenizer()
 
     monkeypatch.setattr(cli, "_embed_tools", tools)
     # The load host records its own settings' sparse parameters: the fake encoder's.
@@ -191,6 +191,18 @@ def test_embed_fills_the_spool_without_the_vault(env, monkeypatch, capsys):
     assert rep["command"] == "embed" and rep["totals"]["docs_new"] == 2
     assert rep["totals"]["docs_refused_coverage"] == 0
     assert env.reports == []
+
+
+def test_embed_reports_the_measured_bm25_term_count(env, capsys):
+    _plan(env)
+    assert cli.main(["embed", "--work", str(env.work), "--spool", str(env.spool)]) == 0
+    out = capsys.readouterr().out
+    (rep,) = _runs_jsonl(env)
+    measure = rep["bm25_terms"]
+    assert measure["chunks"] == rep["totals"]["chunks_written"] > 0
+    assert measure["mean"] > 0 and measure["median"] > 0
+    assert measure["avg_len"] == FakeSparse().parameters["avg_len"]
+    assert "BM25 terms per chunk" in out and "RAG_ENGINE_SPARSE_AVG_LEN" in out
 
 
 def test_embed_reads_the_corpus_root_from_root(env, monkeypatch, tmp_path):

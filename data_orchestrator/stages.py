@@ -531,6 +531,43 @@ class StageStats:
     errors: list = field(default_factory=list)
     refused_coverage: list = field(default_factory=list)
     by_source: dict = field(default_factory=dict)
+    #: embed: ``{BM25 terms of a chunk: chunks}`` over the spools written or kept
+    #: (:func:`bm25_term_count`), the measure ``RAG_ENGINE_SPARSE_AVG_LEN`` is set from.
+    bm25_terms: dict = field(default_factory=dict)
+
+    @property
+    def bm25_chunks(self) -> int:
+        """The chunks whose BM25 term count was measured."""
+        return sum(self.bm25_terms.values())
+
+    @property
+    def bm25_terms_mean(self) -> float | None:
+        """The mean BM25 term count of a chunk (``None`` before any chunk)."""
+        n = self.bm25_chunks
+        return sum(t * c for t, c in self.bm25_terms.items()) / n if n else None
+
+    @property
+    def bm25_terms_median(self) -> float | None:
+        """The median BM25 term count of a chunk (the mean of the two middle ones for an even
+        count; ``None`` before any chunk)."""
+        n = self.bm25_chunks
+        if not n:
+            return None
+        wanted = sorted({(n - 1) // 2, n // 2})
+        found, seen = [], 0
+        for terms in sorted(self.bm25_terms):
+            seen += self.bm25_terms[terms]
+            while wanted and wanted[0] < seen:
+                found.append(terms)
+                wanted.pop(0)
+        return found[0] if len(found) == 1 else (found[0] + found[1]) / 2
+
+    def measure_bm25(self, points, parameters: Mapping | None) -> None:
+        """Add the BM25 term count of each of ``points``' sparse vectors (those it can read)."""
+        for vector in points.sparse:
+            terms = bm25_term_count(vector.indices, vector.values, parameters)
+            if terms is not None:
+                self.bm25_terms[terms] = self.bm25_terms.get(terms, 0) + 1
 
     def bump(self, payload: Mapping, *, new: int = 0, failed: int = 0) -> None:
         """Per-source counters, the shape of the run report's ``sources[]``."""
@@ -539,6 +576,38 @@ class StageStats:
         entry["docs_seen"] += 1
         entry["docs_new"] += new
         entry["docs_failed"] += failed
+
+
+def bm25_term_count(indices: Sequence[int], values: Sequence[float],
+                    parameters: Mapping | None) -> int | None:
+    """The number of BM25 terms ``|d|`` of the passage a sparse vector was encoded from.
+
+    fastembed's ``Qdrant/bm25`` gives each distinct term ``v = f (k + 1) / (f + D)``, with
+    ``D = k (1 - b + b |d| / avg_len)`` and ``|d|`` the sum of the ``f``. So
+    ``f = v D / (k + 1 - v)``; with ``S`` the sum of ``v / (k + 1 - v)``, ``|d| = D S`` gives
+    ``|d| = k (1 - b) S / (1 - k b S / avg_len)``, read from the vector and the encoder's
+    ``parameters`` (``k``, ``b``, ``avg_len``) alone. ``None`` when that cannot be read: no
+    parameters, ``b`` of 1 (the length then cancels out), or weights no BM25 passage has."""
+    if not parameters:
+        return None
+    try:
+        k, b, avg_len = (float(parameters[key]) for key in ("k", "b", "avg_len"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (k > 0 and 0 <= b < 1 and avg_len > 0):
+        return None
+    if len(indices) == 0:
+        return 0
+    total = 0.0
+    for value in values:
+        value = float(value)
+        if not 0 < value < k + 1:
+            return None
+        total += value / (k + 1 - value)
+    denominator = 1 - k * b * total / avg_len
+    if denominator <= 0:
+        return None
+    return round(k * (1 - b) * total / denominator)
 
 
 def _attach(exc: BaseException, stats: StageStats) -> None:
@@ -637,12 +706,16 @@ def _skip_predicate(skip: Sequence[str]) -> Callable[[Section], bool]:
     return lambda section: section.kind == "exhibit" and is_skipped_section(section.name, skip)
 
 
-def _spool_matches(path: Path, expected: Mapping) -> bool:
+def _matching_spool(path: Path, expected: Mapping):
+    """The points of the spool at ``path`` when it reads and its meta has ``expected``'s
+    values, else ``None``."""
     try:
-        _, meta = read_spool(path)
+        points, meta = read_spool(path)
     except SpoolError:
-        return False
-    return all(meta.get(key) == value for key, value in expected.items())
+        return None
+    if all(meta.get(key) == value for key, value in expected.items()):
+        return points
+    return None
 
 
 def embed_work(
@@ -710,7 +783,9 @@ def embed_work(
             progress(item, "error")
             continue
         existed = path.exists()
-        if existed and _spool_matches(path, {**identity, "doc_id": item.doc_id}):
+        kept = _matching_spool(path, {**identity, "doc_id": item.doc_id}) if existed else None
+        if kept is not None:
+            stats.measure_bm25(kept, identity["sparse_parameters"])
             stats.docs_skipped += 1
             stats.bump(item.payload)
             progress(item, "skip")
@@ -750,6 +825,7 @@ def embed_work(
         stats.chunks += n
         stats.coverage_lines += int(points.coverage.get("lines", 0))
         stats.coverage_missing += int(points.coverage.get("missing", 0))
+        stats.measure_bm25(points, identity["sparse_parameters"])
         if n == 0:
             stats.docs_empty += 1
             stats.bump(item.payload)
