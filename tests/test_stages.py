@@ -97,6 +97,11 @@ class MemoryLedger:
         self._done.add(doc_id)
 
 
+PRIMARY_URL = "https://www.sec.gov/Archives/edgar/data/1/000000000125000001/x.htm"
+EX31_URL = "https://www.sec.gov/Archives/edgar/data/1/000000000125000001/ex31.htm"
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
 def _filing(root: Path, doc_id: str, parts, *, year=2025, sidecar=True, schema=1):
     """Write ``raw/<cik>/A1/<year>/<doc_id>.md`` and its sidecar; return their relative paths."""
     rel = Path("raw") / "0000000001" / "A1" / str(year)
@@ -110,8 +115,14 @@ def _filing(root: Path, doc_id: str, parts, *, year=2025, sidecar=True, schema=1
                          "source": "x.htm"})
         start += len(text)
     if sidecar:
+        sources = [{"name": "x.htm", "type": "10-K", "url": PRIMARY_URL},
+                   {"name": "ex31.htm", "type": "EX-31.1", "url": EX31_URL}]
+        for section in sections:
+            if section["kind"] == "exhibit":
+                section["source"] = "ex31.htm"
         (folder / f"{doc_id}.sections.json").write_text(
-            json.dumps({"schema": schema, "title": "t", "form": "10-K", "sections": sections}),
+            json.dumps({"schema": schema, "title": "t", "form": "10-K", "sections": sections,
+                        "sources": sources}),
             encoding="utf-8")
     return str(rel / f"{doc_id}.md"), str(rel / f"{doc_id}.sections.json")
 
@@ -337,6 +348,63 @@ def test_read_work_names_a_bad_line(tmp_path):
 # ---------------------------------------------------------------------------
 # embed
 # ---------------------------------------------------------------------------
+def test_read_sections_gives_each_section_the_url_of_its_source_document():
+    """A real company-corpus 0.6.0 sidecar (ORCL 10-K FY2023): each section's ``source`` is
+    looked up in ``sources`` (by name) and its ``url`` becomes the section's url, so an exhibit
+    cites its own document and an Item the primary document."""
+    path = FIXTURES / "company_sidecar" / "98c65b54973c1ed4.sections.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    sections = stages.read_sections(path)
+    urls = {s["name"]: s["url"] for s in data["sources"]}
+    assert len(sections) == len(data["sections"])
+    base = "https://www.sec.gov/Archives/edgar/data/1341439/000095017023028914/"
+    by_name = {s.name: s for s in sections}
+    assert by_name["Item 1"].url == base + "orcl-20230531.htm"
+    assert by_name["EX-23.01"].url == base + "orcl-ex23_01.htm"
+    assert by_name["EX-99.2"].url == base + "orcl-ex99_2.htm"
+    for raw, section in zip(data["sections"], sections):
+        assert section.url == urls[raw["source"]]
+
+
+def _sidecar(tmp_path, sections, sources):
+    path = tmp_path / "x.sections.json"
+    path.write_text(json.dumps({"schema": 1, "sections": sections, "sources": sources}),
+                    encoding="utf-8")
+    return path
+
+
+def test_read_sections_an_empty_url_or_no_source_is_none(tmp_path):
+    """A part of a split complete submission (before ~2001) has an empty url: the section gets
+    none, and its points keep the row's ``source_url``. No ``source`` key: none either."""
+    path = _sidecar(tmp_path, [
+        {"name": "Item 1", "kind": "item", "start": 0, "end": 5, "source": "0001.txt-1"},
+        {"name": "Other", "kind": "other", "start": 5, "end": 9}],
+        [{"name": "0001.txt-1", "type": "10-K", "url": ""}])
+    assert [s.url for s in stages.read_sections(path)] == [None, None]
+
+
+def test_read_sections_refuses_a_source_missing_from_the_inventory(tmp_path):
+    path = _sidecar(tmp_path, [{"name": "EX-13", "kind": "exhibit", "start": 0, "end": 5,
+                                "source": "ex13.htm"}],
+                    [{"name": "x.htm", "type": "10-K", "url": "https://example.com/x.htm"}])
+    with pytest.raises(ValueError, match="ex13.htm"):
+        stages.read_sections(path)
+
+
+def test_an_exhibit_s_points_cite_its_own_document(corpus_root, spool_dir):
+    """Spec 5.9: ``source_url`` is the section's source document, ``document_url`` stays the
+    filing's primary document (the row's)."""
+    item = _item(corpus_root, "d1", parts=[("Item 1", "item", ITEM1),
+                                           ("EX-13", "exhibit", EX31)],
+                 source_url="https://www.sec.gov/index.htm", document_url=PRIMARY_URL)
+    _embed([item], corpus_root, spool_dir)
+    points, _ = read_spool(stages.spool_path(spool_dir, "d1"))
+    by_section = {p["section"]: p for p in points.payloads}
+    assert by_section["EX-13"]["source_url"] == EX31_URL
+    assert by_section["Item 1"]["source_url"] == PRIMARY_URL
+    assert {p["document_url"] for p in points.payloads} == {PRIMARY_URL}
+
+
 def test_embed_without_vault_or_qdrant(monkeypatch, corpus_root, spool_dir):
     """embed needs no vault and no Qdrant: both raise if touched."""
     import psycopg2

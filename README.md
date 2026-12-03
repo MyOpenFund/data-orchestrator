@@ -400,7 +400,13 @@ the stages.
   (`DATA_ORCHESTRATOR_COVERAGE_MAX_MISSING_LINES`,
   `DATA_ORCHESTRATOR_COVERAGE_CHECK_DIGIT_LINES`), embeds the chunks (dense
   e5, torch; sparse BM25, fastembed) and writes **one spool file per filing**,
-  `<spool>/<doc_id>.npz`, atomically. A filing whose spool reads cleanly with
+  `<spool>/<doc_id>.npz`, atomically. Each section's points carry as
+  `source_url` the URL of the section's own source document (the sidecar's
+  `sources[].url` of its `source`: an exhibit filed as its own document cites
+  that document, an Item the primary document; spec 5.9), and `document_url`
+  stays the row's (the primary document); a part of a split complete
+  submission (before ~2001, empty url) keeps the row's `source_url`. A
+  filing whose spool reads cleanly with
   the same model, chunking and BM25 parameters is skipped; a spool that fails
   to read (a killed process) or was made with other parameters is written
   again (`spools_rewritten`). A filing the gate refuses gets no spool and is
@@ -973,6 +979,20 @@ key. No point carries `mime_type` before this, so the first run writes every
 ledger document that has one in the vault. This is how a collection
 ingested before the links were sent is aligned (see
 [SYNC-METADATA.md](SYNC-METADATA.md#aligning-the-links-include-links)).
+
+**`--include-links` on a company collection (`company-e5b-v2`) resets the
+per-section `source_url`.** The stages give each section's points the URL of
+its own source document (the sidecar's `sources[].url`: an exhibit's own
+`.htm`, the primary document for an Item; see
+["Company filings: plan, embed, load"](#company-filings-plan-embed-load)),
+while the vault row holds one `source_url` per filing (its index page).
+`sync-metadata` writes one value per document, so `--include-links` would
+set every point of a filing to the row's `source_url` and lose the
+per-section ones. This is a deliberate limit, not handled per point: do not
+run `--include-links` on a company v2 collection; restoring the per-section
+URLs means embedding and loading the filings again (`plan` with a fresh
+`--collection`, or after deleting their `rag_ingestions` rows). The dates,
+and `--include-title`, are unaffected.
 
 **Every point is read.** rag-engine copies the same metadata into every point
 of one ingestion (`ingest_document` hands one mapping to `build_payload` for

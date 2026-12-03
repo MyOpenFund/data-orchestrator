@@ -503,9 +503,42 @@ def spool_path(spool_dir: str | os.PathLike, doc_id: str) -> Path:
 SIDECAR_SCHEMA = 1
 
 
+def _source_urls(path: Path, data: Mapping) -> dict[str, str | None]:
+    """``name -> url`` of the sidecar's ``sources`` inventory; an empty url (a part of a split
+    complete submission, which has no URL of its own) is ``None``."""
+    raw = data.get("sources") or []
+    if not isinstance(raw, list):
+        raise ValueError(f"sidecar {path}: sources is not a list")
+    urls: dict[str, str | None] = {}
+    for source in raw:
+        if not isinstance(source, dict) or not isinstance(source.get("name"), str):
+            raise ValueError(f"sidecar {path}: a source has no name")
+        url = source.get("url")
+        urls.setdefault(source["name"], url.strip() if isinstance(url, str) and url.strip()
+                        else None)
+    return urls
+
+
+def _section_url(path: Path, raw: Mapping, urls: Mapping[str, str | None]) -> str | None:
+    name = raw.get("source")
+    if name is None:
+        return None
+    if name not in urls:
+        raise ValueError(f"sidecar {path}: section {raw.get('name')!r} names the source {name!r}, "
+                         "which is not in its sources")
+    return urls[name]
+
+
 def read_sections(path: Path) -> list[Section]:
     """The sections of a sidecar (``<doc_id>.sections.json``, schema 1); ``ValueError`` naming
-    the file when it is not one."""
+    the file when it is not one.
+
+    Each section's ``url`` is the ``url`` of its ``source`` in the sidecar's ``sources``
+    inventory (``rag_engine.sections.Section.url``: the ``source_url`` of its points, spec
+    5.9), so an exhibit cites its own document and an Item the primary document. A section
+    without ``source``, or whose source has an empty url (a part of a split complete
+    submission, before ~2001), has none: its points keep the row's ``source_url``. A
+    ``source`` missing from ``sources`` is a ``ValueError``."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
@@ -516,9 +549,11 @@ def read_sections(path: Path) -> list[Section]:
     raw = data.get("sections")
     if not isinstance(raw, list):
         raise ValueError(f"sidecar {path} has no list of sections")
+    urls = _source_urls(path, data)
     try:
-        return [Section(name=s["name"], kind=s["kind"], start=s["start"], end=s["end"]) for s in raw]
-    except (KeyError, TypeError) as exc:
+        return [Section(name=s["name"], kind=s["kind"], start=s["start"], end=s["end"],
+                        url=_section_url(path, s, urls)) for s in raw]
+    except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError(f"sidecar {path}: a section lacks name, kind, start or end ({exc})") from exc
 
 
