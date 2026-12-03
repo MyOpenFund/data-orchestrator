@@ -529,6 +529,21 @@ merged. Four things change for an existing installation:
    CHANGELOG declares (a `.md` / `.txt` whose YAML header follows a BOM or
    ends its lines in CRLF is cut differently on re-ingestion), and the
    reserved keys of point 4.
+
+   Record the environment before and after the install (`pip freeze >
+   freeze-before.txt`, then `freeze-after.txt`, and `diff` them): the `onnx`
+   extra adds fastembed and onnxruntime, and their dependencies can move
+   shared libraries (numpy, tokenizers, huggingface-hub) that the NAS's other
+   tools use. Roll back with `pip install -r freeze-before.txt` if anything
+   outside this repository breaks.
+
+   The torch passage embedder of `intfloat/multilingual-e5-base` now loads
+   the commit its ONNX query side is pinned to
+   (`rag_engine.embedding.ONNX_MODELS`, `d1287505…`) rather than the Hub's
+   `main`, on the central-bank path too. The weights are the same as long as
+   `main` is still that commit; a host whose model cache holds only another
+   snapshot downloads the pinned one on its first run (an offline host needs
+   it in its cache first).
 2. **`--corpus company` routes to `company-e5b-v2`**, a hybrid collection
    (see the README, "Collections & embedding model"). `company-e5b-v1` is no
    longer the default; `vault --corpus company` exits 2 before any work, its

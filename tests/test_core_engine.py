@@ -1004,7 +1004,32 @@ def test_the_default_embedder_gets_the_model_and_cache_of_the_run_s_settings(mon
     settings = Settings(model_name="org/run-model", model_dim=8, model_cache="/run/cache",
                         passage_prefix="p: ")
     assert isinstance(core.build_embedder(settings), Recorder)
-    assert built == [("org/run-model", 8, "p: ", {"cache_dir": "/run/cache"})]
+    # A model outside the engine's pinned table loads the Hub default branch.
+    assert built == [("org/run-model", 8, "p: ", {"cache_dir": "/run/cache", "revision": None})]
+
+
+def test_the_default_embedder_of_e5_base_loads_the_engine_s_pinned_revision(monkeypatch):
+    """The production model (multilingual-e5-base) is in the engine's pinned
+    table: the torch passage side loads the commit the onnx query side is
+    pinned to, and says so in ``model_revision``."""
+    import rag_engine.embedding as engine_embedding
+    from rag_engine.embedding import ONNX_MODELS
+
+    import data_orchestrator.core as core
+
+    built = []
+
+    class Recorder:
+        def __init__(self, spec, **kwargs):
+            built.append(kwargs)
+
+    monkeypatch.setattr(engine_embedding, "TorchEmbedder", Recorder)
+    settings = Settings(model_name="intfloat/multilingual-e5-base", model_dim=768,
+                        model_cache="/run/cache")
+    core.build_embedder(settings)
+    pinned = ONNX_MODELS["intfloat/multilingual-e5-base"].revision
+    assert len(pinned) == 40
+    assert built == [{"cache_dir": "/run/cache", "revision": pinned}]
 
 
 # ---------------------------------------------------------------------------
