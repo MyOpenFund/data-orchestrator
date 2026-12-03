@@ -323,11 +323,30 @@ def record_identity(store, collection: str, identity: CollectionIdentity) -> Non
     store.client.update_collection(collection, metadata={IDENTITY_METADATA_KEY: identity.as_dict()})
 
 
-def check_identity(store, collection: str, identity: CollectionIdentity) -> None:
-    """Raise :class:`CollectionIdentityError` when ``collection`` records another identity
-    than ``identity``. Nothing recorded (or no collection) passes."""
+def target_identity(store, collection: str, identity: CollectionIdentity) -> CollectionIdentity:
+    """The identity the spools of ``collection`` must have: the recorded one once the
+    collection holds points; ``identity`` (this run's) when the collection does not exist or
+    is empty, whatever it records (a first load that failed after recording leaves an empty
+    collection with an identity: corrected settings may record theirs). A collection that
+    holds points but records no identity raises :class:`CollectionIdentityError`."""
+    if not store.client.collection_exists(collection):
+        return identity
     recorded = recorded_identity(store, collection)
-    if recorded is None or recorded == identity:
+    count = store.count(collection)
+    if recorded is None and count:
+        raise CollectionIdentityError(
+            f"collection {collection!r} holds {count} point(s) but no recorded identity "
+            f"(model, chunking, sparse parameters; metadata key {IDENTITY_METADATA_KEY!r}): "
+            "its vectors cannot be checked against the spools; use another --collection")
+    return recorded if recorded is not None and count else identity
+
+
+def check_identity(store, collection: str, identity: CollectionIdentity) -> None:
+    """Raise :class:`CollectionIdentityError` when ``collection`` holds points and records
+    another identity than ``identity`` (:func:`target_identity`). No collection, or an empty
+    one, passes."""
+    recorded = target_identity(store, collection, identity)
+    if recorded == identity:
         return
     raise CollectionIdentityError(
         f"collection {collection!r} records other vector parameters than this run's settings "
@@ -768,11 +787,14 @@ def load_work(
     """Upsert the spool of each filing of ``items`` into ``collection``, then record it.
 
     First ``core.prepare_collection(store, collection, dim, layout=layout)`` (the hybrid
-    collection and the company payload indexes, created or checked). The collection's recorded
-    identity (:func:`recorded_identity`) is what every spool must match; a collection with none
-    is given ``identity`` (this host's settings) right before its first spool that matches it
-    is loaded; a collection that holds points but records no identity raises
-    :class:`CollectionIdentityError` before anything is written.
+    collection and the company payload indexes, created or checked). Every spool must match
+    :func:`target_identity`: the collection's recorded identity once it holds points, else
+    ``identity`` (this host's settings), which is recorded right before the first spool that
+    matches it is loaded (replacing what an empty collection recorded); a collection that holds
+    points but records no identity raises :class:`CollectionIdentityError` before anything is
+    written, and so does an identity whose dense revision is not a commit, when it would be
+    recorded. The ``ledger`` should carry the ``embedding_version`` of the same
+    :func:`target_identity` (the CLI builds it so).
 
     Per filing: already in ``ledger`` -> ``docs_skipped`` (its leftover spool removed unless
     ``keep_spool``); no spool -> ``docs_no_spool``; else ``guard()`` (the vault lock), then
@@ -788,15 +810,8 @@ def load_work(
     stats = StageStats()
     try:
         prepare_collection(store, collection, dim, layout=layout)
-        recorded = recorded_identity(store, collection)
-        if recorded is None:
-            count = store.count(collection)
-            if count:
-                raise CollectionIdentityError(
-                    f"collection {collection!r} holds {count} point(s) but no recorded identity "
-                    f"(model, chunking, sparse parameters; metadata key {IDENTITY_METADATA_KEY!r}): "
-                    "its vectors cannot be checked against the spools; use another --collection")
-        target = recorded or identity
+        target = target_identity(store, collection, identity)
+        recorded = target if recorded_identity(store, collection) == target else None
         for item in items:
             stats.docs_seen += 1
             if item.doc_id in ledger:

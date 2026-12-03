@@ -717,6 +717,29 @@ def test_the_identity_is_recorded_only_once_a_spool_matches_it(corpus_root, spoo
     assert stages.recorded_identity(store, COLLECTION) is None
 
 
+def test_an_empty_collection_s_identity_is_recorded_again(corpus_root, spool_dir, store):
+    """A first load that failed after recording leaves an empty collection with an identity:
+    a run with corrected settings re-records it (a collection with no point holds no vector
+    to protect)."""
+    stale = _identity(FakeSparse(avg_len=80.0))
+    stages.prepare_collection(store, COLLECTION, DIM, layout=LAYOUT)
+    stages.record_identity(store, COLLECTION, stale)
+    stages.check_identity(store, COLLECTION, _identity())     # empty: any identity passes
+    items = [_item(corpus_root, "d1")]
+    _embed(items, corpus_root, spool_dir)
+    stats = _load(items, spool_dir, store, MemoryLedger())
+    assert (stats.docs_done, stats.docs_failed) == (1, 0)
+    assert stages.recorded_identity(store, COLLECTION) == _identity()
+    # With points in, it is fixed: the stale identity is refused from now on.
+    with pytest.raises(stages.CollectionIdentityError, match="avg_len"):
+        stages.check_identity(store, COLLECTION, stale)
+    assert stages.target_identity(store, COLLECTION, stale) == _identity()
+
+
+def test_target_identity_is_this_run_s_for_a_missing_or_empty_collection(store):
+    assert stages.target_identity(store, "nothing-here", _identity()) == _identity()
+
+
 def test_load_refuses_a_collection_with_points_and_no_recorded_identity(corpus_root, spool_dir,
                                                                         store):
     items = [_item(corpus_root, "d1")]

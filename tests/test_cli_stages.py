@@ -306,7 +306,8 @@ def test_a_load_failure_is_counted_and_the_spool_kept(env, capsys):
     assert rep["totals"]["docs_failed"] == 1 and rep["failed_doc_ids"] == ["d1"]
 
 
-def test_a_collection_of_other_settings_is_a_fatal_load(env, capsys):
+def test_a_collection_of_other_settings_refuses_every_spool_by_name(env, capsys):
+    from qdrant_client import models
     from rag_engine.store import CollectionLayout
 
     _plan(env)
@@ -314,11 +315,33 @@ def test_a_collection_of_other_settings_is_a_fatal_load(env, capsys):
     env.store.ensure_collection("company-e5b-v2", 8, layout=CollectionLayout())
     stages.record_identity(env.store, "company-e5b-v2", stages.CollectionIdentity(
         model=MODEL, model_revision="b" * 40, chunking="v2", sparse_parameters=None))
+    env.store.client.upsert("company-e5b-v2", [models.PointStruct(   # not empty: fixed
+        id=1, vector={"dense": [0.1] * 8, "bm25": models.SparseVector(indices=[1], values=[1.0])},
+        payload={"doc_id": "other"})])
     rc = cli.main(["load", "--work", str(env.work), "--spool", str(env.spool)])
     err = capsys.readouterr().err
     assert rc == 3 and "identity" in err                 # every spool refused, named
     assert env.conn.ingestions == []
     assert len(list(env.spool.iterdir())) == 2
+
+
+def test_the_ledger_records_the_collection_s_identity_not_the_load_host_s(env, monkeypatch):
+    """The load host's settings differ from what the collection records (here the BM25
+    revision): the spools that match the collection are loaded, and rag_ingestions gets the
+    embedding_version of the recorded identity, the vectors' truth."""
+    _plan(env)
+    _embed(env)
+    first = env.tmp / "first.jsonl"
+    stages.write_work(first, stages.read_work(env.work)[:1])
+    assert cli.main(["load", "--work", str(first), "--spool", str(env.spool)]) == 0
+    recorded = stages.recorded_identity(env.store, "company-e5b-v2")
+    other = {**FakeSparse().parameters, "revision": "e" * 40}
+    monkeypatch.setattr(stages, "sparse_parameters", lambda settings: other)
+    assert cli.main(["load", "--work", str(env.work), "--spool", str(env.spool)]) == 0
+    versions = [m[5] for m in env.conn.ingestions]
+    assert [m[0] for m in env.conn.ingestions] == ["d1", "d2"]
+    assert versions == [stages.embedding_version(recorded)] * 2
+    assert versions[0].endswith("@fffffff")
 
 
 # ---------------------------------------------------------------------------

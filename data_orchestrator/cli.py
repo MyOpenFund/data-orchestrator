@@ -1733,11 +1733,14 @@ def _run_load(args, route, collection: str) -> int:
         conn = vault_mod.connect()
         vault_mod.lock_collection(conn, collection, exclusive=False, holder="load")
         vault_mod.require_contract_schema(conn)
-        ledger = _load_ledger(vault_mod, conn, args, collection, identity)
-        print(f"Resume ledger (vault): rag_ingestions/{collection} "
-              f"({len(ledger)} docs already done)")
         store = _stage_store(settings)
         _print_qdrant_target(getattr(store, "host", None), getattr(store, "port", None))
+        # The ledger records what the vectors are: the collection's identity once it holds
+        # points (the spools must match it), not this host's settings.
+        ledger = _load_ledger(vault_mod, conn, args, collection,
+                              stages.target_identity(store, collection, identity))
+        print(f"Resume ledger (vault): rag_ingestions/{collection} "
+              f"({len(ledger)} docs already done)")
         print(f"→ load: {len(items)} filing(s) from {args.spool} into '{collection}' "
               f"(keep spool: {'yes' if keep else 'no'})")
         stats = stages.load_work(
