@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]  # PEP 639 `license = "MIT"` (string form) needs setuptools 77+
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,8 @@ version = "0.1.0"
 description = "Ingestion orchestrator: vault-selected documents through the rag-engine library into Qdrant."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "jeulinmarc", email = "jeulinmarc@gmail.com" }]
 keywords = ["rag", "ingestion", "qdrant", "embeddings", "central-bank"]
 
