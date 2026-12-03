@@ -19,10 +19,12 @@ drives the rag-engine library (a dependency, see ``README.md``)::
 (equivalently ``python -m data_orchestrator.cli <source> ...``)
 
 The default collection is routed per corpus by
-``routing.collection_name`` — ``{corpus}-{model_tag}-v1``, e.g.
+``routing.collection_name`` — ``{corpus}-{model_tag}-v{n}``, ``n`` the
+route's collection version, e.g.
 ``central-bank-e5b-v1`` for the ``cb_corpus`` source or ``vault --corpus
-central-bank``, ``company-e5b-v1`` for ``vault --corpus company`` — for every
-source, never a hard-coded legacy name. The ``cb_corpus`` disk source implies
+central-bank``; ``company-e5b-v2`` for the company corpus (a route with a
+hybrid layout and its own version) — for every source, never a hard-coded
+legacy name. The ``cb_corpus`` disk source implies
 the ``central-bank`` corpus, which is also the default of the other commands;
 an explicit ``--corpus`` always wins. Company documents come from the vault:
 the company corpus has no disk source, and its collection (``company-e5b-v2``,

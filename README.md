@@ -156,9 +156,9 @@ the `vault` source:
    | `DATA_ORCHESTRATOR_COVERAGE_MAX_MISSING_LINES` | optional whole number >= 0, default `0`: the lines of a section of a company filing its chunks may lose before the **coverage gate** refuses the whole filing (`embed`: no spool, counted in `docs_refused_coverage`; see [Company filings](#company-filings-plan-embed-load)). `0` refuses any missing line. Anything else is an error (exit 2) |
    | `DATA_ORCHESTRATOR_COVERAGE_CHECK_DIGIT_LINES` | optional `true`/`false` (`1`/`0`, `yes`/`no`, `on`/`off`), default `true`: the coverage gate also checks the lines of digits without a letter (numeric table rows, page numbers); `false` checks lines with a letter only. Anything else is an error (exit 2) |
    | `DATA_ORCHESTRATOR_KEEP_SPOOL` | optional `true`/`false`, default `false`: `load` keeps each spool file once it is loaded and recorded (as `--keep-spool`); by default it deletes it. Anything else is an error (exit 2) |
-   | `RAG_ENGINE_SPARSE_AVG_LEN` | **set it before the big company run**: the average number of terms (stemmed words without stopwords, not e5 tokens) of a chunk of the corpus, the `avg_len` of the BM25 sparse vectors (read by rag-engine; default `256.0`, fastembed's). It changes every passage vector and must be the same for a whole collection: the pilot measures the corpus mean, and the value goes into the `.env` of every host that runs `embed` or `load`. The collection records it with the other BM25 parameters; a spool encoded with another value is refused by `load` (see [Company filings](#company-filings-plan-embed-load)). A number above 0, else exit 2 |
+   | `RAG_ENGINE_SPARSE_AVG_LEN` | **set it before the big company run**: the average number of terms (stemmed words without stopwords, not e5 tokens) of a chunk of the corpus, the `avg_len` of the BM25 sparse vectors (read by rag-engine; default `256.0`, fastembed's). It changes every passage vector and must be the same for a whole collection: the pilot measures the corpus mean (`embed` prints it and writes it to its report, `bm25_terms.mean`), and the value goes into the `.env` of every host that runs `embed` or `load`. The collection records it with the other BM25 parameters; a spool encoded with another value is refused by `load` (see [Company filings](#company-filings-plan-embed-load)). A number above 0, else exit 2 |
    | `RAG_ENGINE_SPARSE_MODEL` / `RAG_ENGINE_SPARSE_MODEL_REVISION` / `RAG_ENGINE_SPARSE_LANGUAGE` / `RAG_ENGINE_SPARSE_K` / `RAG_ENGINE_SPARSE_B` / `RAG_ENGINE_SPARSE_TOKEN_MAX_LENGTH` | leave unset (defaults `Qdrant/bm25` at the revision the engine pins, `english`, `1.2`, `0.75`, `40`): the other BM25 parameters of the company collection (read by rag-engine; recorded with the collection like `RAG_ENGINE_SPARSE_AVG_LEN`). An invalid value (an unpinned revision, `b` outside `[0, 1]`, ...) is an error on every run (exit 2) |
-   | `RAG_ENGINE_MODEL_CACHE` | optional, where the pinned model files are cached (read by rag-engine): the BM25 stopword files and the e5 `tokenizer.json` of `embed`, fetched once from the Hugging Face Hub at their pinned revision and checked by SHA-256 (default: `FASTEMBED_CACHE_PATH`, else `<temporary directory>/fastembed_cache`); the torch model too |
+   | `RAG_ENGINE_MODEL_CACHE` | optional, where the pinned model files are cached (read by rag-engine): the BM25 stopword files and the e5 `tokenizer.json` of `embed`, fetched once from the Hugging Face Hub at their pinned revision and checked by SHA-256 (default: `FASTEMBED_CACHE_PATH`, else `<temporary directory>/fastembed_cache`); the torch model too. **Set it on a Mac** (e.g. `~/models`): macOS purges the temporary directory, and an offline run then finds no file |
    | `DATA_ORCHESTRATOR_DEGRADED_FAILURE_RATIO` | optional plain decimal in `[0, 1]`, default `0.10` (see [Run reports](#run-reports-and-exit-codes)); anything else is an error (exit 2) |
    | `DATA_ORCHESTRATOR_REPORT_DOC_IDS` | optional whole number >= 0, default `20`: how many `doc_id`s of the documents skipped, never read, a run report names per kind (`bad_local_path_doc_ids`, `refused_contract_doc_ids`; the counts beside them are always whole; `0` names none). Anything else is an error (exit 2) |
 
@@ -371,9 +371,10 @@ data-orchestrator load --work work.jsonl --spool spool
 route's section doc types (`A1`, the only one accepted). On one host,
 `vault --corpus company --pipeline` chains them (work list under
 `<state dir>/work/`, or `--out`; spool `<state dir>/spool/<collection>`, or
-`--spool`), one vault session and the shared collection lock held
-throughout; it checks the collection's recorded identity (below) before the
-model is loaded. Plain `vault --corpus company` stays refused (exit 2), naming
+`--spool`), the shared collection lock held on a vault session for plan and
+embed, then on a new session opened after embedding for load (a session
+rarely outlives hours of embedding on a laptop); it checks the collection's
+recorded identity (below) before the model is loaded. Plain `vault --corpus company` stays refused (exit 2), naming
 the stages.
 
 - **`plan`** (vault, no Qdrant) selects what the collection has not ingested:
@@ -406,7 +407,8 @@ the stages.
   that document, an Item the primary document; spec 5.9), and `document_url`
   stays the row's (the primary document); a part of a split complete
   submission (before ~2001, empty url) keeps the row's `source_url`. A
-  filing whose spool reads cleanly with
+  filing whose spool reads cleanly, for the same Markdown (the work item's
+  `sha256`: a filing converted again is embedded again), with
   the same model, chunking and BM25 parameters is skipped; a spool that fails
   to read (a killed process) or was made with other parameters is written
   again (`spools_rewritten`). A filing the gate refuses gets no spool and is
@@ -414,7 +416,12 @@ the stages.
   `refused_coverage_doc_ids` and on stderr with the section and the lines
   lost). A missing file, a sidecar that does not tile the Markdown or of
   another schema fails that filing, named; the run goes on. Its report is
-  appended to `<state dir>/runs.jsonl` (no vault).
+  appended to `<state dir>/runs.jsonl` (no vault). It also prints and
+  reports (`bm25_terms`: `chunks`, `mean`, `median`, and the `avg_len` the
+  spools were encoded with) the **BM25 term count of the chunks** of the
+  spools it wrote or kept, read back from the sparse vectors: the measure
+  `RAG_ENGINE_SPARSE_AVG_LEN` is set from (the 25 pilot 10-Ks: mean 83.4,
+  median 60).
 - **`load`** (vault and Qdrant) creates or checks the collection
   (`core.prepare_collection`: the hybrid layout and the company payload
   indexes), then per filing: already in `rag_ingestions` for the collection:
@@ -422,7 +429,10 @@ the stages.
   else the spool is upserted (`rag_engine.spool.load_spool`), then the filing
   is recorded in `rag_ingestions` (chunk count; `embedding_version`
   `e5-prefixes-v1+chunking-v2+min_words=0+Qdrant/bm25@<revision, 7 digits>`), then the
-  spool is deleted unless `--keep-spool` / `DATA_ORCHESTRATOR_KEEP_SPOOL`.
+  spool is deleted unless `--keep-spool` / `DATA_ORCHESTRATOR_KEEP_SPOOL`
+  (a spool that cannot be deleted is named and counted,
+  `spools_not_removed`, never a failure: the filing is in). A `--spool`
+  directory that does not exist is a usage error (exit 2).
   **Any error before the record means not loaded**: no record, the spool is
   kept, the filing is named, and the next run loads it again (point ids are
   deterministic: loading twice changes nothing). A spool replaces every
@@ -446,9 +456,42 @@ loaded only if it carries the recorded values: a spool embedded with another
 `RAG_ENGINE_SPARSE_AVG_LEN` (a GPU host whose `.env` differs, say) is refused
 by name (`SpoolError ... (identity): sparse_parameters ...`), never mixed in;
 `--pipeline` refuses to start when this host's settings differ. A collection
-that holds points but records no identity is refused whole (exit 1). **Set
+that holds points but records no identity is refused whole (exit 1). **A
+collection with no point** (a first load that failed after recording, say)
+does not hold its identity: the next load records its own settings again.
+`rag_ingestions` records each filing with the `embedding_version` of the
+collection's identity, not of the load host's settings. **Set
 `RAG_ENGINE_SPARSE_AVG_LEN` to the corpus mean measured by the pilot before
 the big run**, on every host.
+
+**The pilot goes into a scratch collection**, never `company-e5b-v2`: its
+first load would record the default `avg_len` (256.0) there, and every spool
+of the big run (encoded with the measured mean) would then be refused.
+
+```bash
+data-orchestrator plan --corpus company --years 2024 --limit 20 --collection company-e5b-v2-pilot --out pilot.jsonl
+data-orchestrator embed --work pilot.jsonl --spool pilot-spool
+data-orchestrator load --work pilot.jsonl --spool pilot-spool --collection company-e5b-v2-pilot
+```
+
+Read `bm25_terms.mean` from the embed report (or its summary line), set
+`RAG_ENGINE_SPARSE_AVG_LEN` to it in the `.env` of every host, then run the
+big one into `company-e5b-v2`. To reset a collection whose recorded identity
+is wrong (a pilot run into it by mistake): drop the Qdrant collection, then
+delete its rows of the ledger, or the anti-join of `plan` would skip those
+filings for ever:
+
+```sql
+DELETE FROM rag_ingestions WHERE collection = 'company-e5b-v2';
+```
+
+**Long runs: slice them.** Spools are deleted only by `load`, and a 10-K
+spool weighs about 3.5 MB (88.4 MB for the 25 pilot 10-Ks): ten years of
+10-Ks is about 18 GB of spool before the first load, more for the earlier
+years. Run the big job by year slices (`--years 2025`, then `2024`, ...),
+each `plan` / `embed` / `load` (or `--pipeline`) to the end before the next,
+or run the split stages and `load` after each `embed` slice. Check the free
+disk before each slice.
 
 **Reports and outcomes** follow the other runs ([Run
 reports](#run-reports-and-exit-codes)): one report per stage (`command`
