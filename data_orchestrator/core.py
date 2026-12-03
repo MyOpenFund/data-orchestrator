@@ -36,8 +36,10 @@ from typing import Callable, Iterable, Mapping, Optional
 
 from rag_engine.config import ConfigError, Settings
 from rag_engine.ingest import ingest_document
-from rag_engine.schema import DERIVED_KEYS, RESERVED_KEYS
-from rag_engine.store import CollectionMismatchError, QdrantAuthError, QdrantStore
+from rag_engine.schema import DERIVED_KEYS, PAYLOAD_INDEXES, RESERVED_KEYS
+from rag_engine.store import (
+    COMPANY_INDEXES, CollectionLayout, CollectionMismatchError, QdrantAuthError, QdrantStore,
+)
 
 from .routing import (
     DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIM_ENV, ENGINE_DIM_ENV, embedding_model_name,
@@ -116,6 +118,45 @@ def build_embedder(settings: Settings):
     from rag_engine.embedding import make_embedder
 
     return make_embedder(settings)
+
+
+def payload_indexes(layout: CollectionLayout | None) -> tuple[tuple[str, str], ...]:
+    """The payload indexes of a collection of ``layout``: the engine's
+    default list (``rag_engine.schema.PAYLOAD_INDEXES``) for one unnamed
+    vector, the company list (``rag_engine.store.COMPANY_INDEXES``, complete
+    on its own: ``doc_id`` and ``date`` included) for a hybrid layout."""
+    return PAYLOAD_INDEXES if layout is None else COMPANY_INDEXES
+
+
+def prepare_collection(store: QdrantStore, collection: str, dim: int, *,
+                       layout: CollectionLayout | None = None) -> list[str]:
+    """Create ``collection`` or check it, before anything is written to it.
+
+    ``layout`` is the route's (``routing.CorpusRoute.layout``):
+
+    - ``None``: ``store.ensure_collection(collection, dim)``, the call every
+      single-vector run has always made (one unnamed cosine vector of ``dim``);
+      no payload index is created. Returns ``[]``.
+    - a ``CollectionLayout``: ``store.ensure_collection(collection, dim,
+      layout=layout)`` (the hybrid collection, created or checked: named dense
+      and sparse vectors, quantisation, on-disk settings), then
+      ``store.ensure_payload_indexes(collection, payload_indexes(layout))``.
+      Returns the indexes created now.
+
+    A collection that is not what ``layout`` asks for (a single-vector
+    collection checked with a layout, a hybrid one checked without, another
+    dimension, an index of another kind) raises ``CollectionMismatchError``
+    with ``": use another --collection"`` appended, before any point or
+    index is written.
+    """
+    try:
+        if layout is None:
+            store.ensure_collection(collection, dim)
+            return []
+        store.ensure_collection(collection, dim, layout=layout)
+        return store.ensure_payload_indexes(collection, payload_indexes(layout))
+    except CollectionMismatchError as exc:
+        raise CollectionMismatchError(f"{exc}: use another --collection") from exc
 
 
 def _check_batch_size(batch_size: int | None) -> None:
@@ -357,6 +398,7 @@ def run_ingest(
     on_target: Optional[Callable[[object, object], None]] = None,
     settings: Settings | None = None,
     guard: Optional[Callable[[], None]] = None,
+    layout: CollectionLayout | None = None,
 ) -> IngestStats:
     """Ingest a stream of items into ``collection``.
 
@@ -397,7 +439,20 @@ def run_ingest(
     constructed and before any collection work, with the store's ``host`` and
     ``port`` attributes (``None`` when it has none): the Qdrant the run really
     writes to.
+
+    ``layout`` is the collection's (the corpus route's,
+    ``routing.CorpusRoute.layout``). This per-document path writes one
+    unnamed vector per point (``rag_engine.ingest.ingest_document``), so only
+    ``None`` is accepted: a hybrid layout (the company route's
+    ``company-e5b-v2``) raises ``ValueError`` before the store, the embedder
+    or the collection are touched. That collection is written by the plan /
+    embed / load stages, which call :func:`prepare_collection` with it.
     """
+    if layout is not None:
+        raise ValueError(
+            f"collection {collection!r} has a hybrid layout (named dense and sparse "
+            "vectors): the per-document ingestion writes single-vector points and "
+            "cannot fill it; it is written by the plan / embed / load stages")
     stats = IngestStats()
     _check_batch_size(batch_size)
     if settings is None:
@@ -412,10 +467,7 @@ def run_ingest(
     try:
         # Inside the try/finally that releases an owned embedder: a raising
         # ensure_collection must not leak it.
-        try:
-            store.ensure_collection(collection, embedder.dim)
-        except CollectionMismatchError as exc:
-            raise CollectionMismatchError(f"{exc}: use another --collection") from exc
+        prepare_collection(store, collection, embedder.dim)
         for item in items:
             stats.docs_seen += 1
 

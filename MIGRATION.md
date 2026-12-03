@@ -488,3 +488,38 @@ is for.
 Point ids depend only on `doc_id`, the page and the chunk position
 (`rag_engine.schema.point_id`, the algorithm this repository had): a document
 ingested again with the same chunking overwrites its points in place.
+
+## rag-engine 0.3.0 and the company route v2 (2026-12)
+
+The pin moves to rag-engine 0.3.0 (the company filings work: hybrid collection
+layout, sparse BM25, section points, spool). Three things change for an
+existing installation:
+
+1. **The distribution is renamed** `rag-engine` → `myopenfund-rag-engine`
+   (same import package, `rag_engine`). Installing the new pin over an
+   environment that holds the old distribution leaves both registered over
+   the same files, and a later `pip uninstall rag-engine` would delete the
+   engine's files. Before `pip install -e .`, remove the old one:
+
+   ```bash
+   pip uninstall -y rag-engine
+   ```
+
+   then install as usual and run `python tools/check_engine_pin.py`. The
+   central-bank path keeps the same call into the engine and the v1
+   chunking, byte-identical by the engine's goldens and
+   `tests/test_engine_parity.py`, with the one exception rag-engine's
+   CHANGELOG declares: a `.md` / `.txt` whose YAML header follows a BOM or
+   ends its lines in CRLF is cut differently on re-ingestion.
+2. **`--corpus company` routes to `company-e5b-v2`**, a hybrid collection
+   (see the README, "Collections & embedding model"). `company-e5b-v1` is no
+   longer the default; `vault --corpus company` exits 2 before any work (the
+   plan / embed / load stages write v2), its `--count-only` still counts. A
+   `company-e5b-v2` that already exists as one unnamed vector is refused before
+   any write. `central-bank-e5b-v1` is unchanged.
+3. **Three more `extra` keys are dropped from payloads by default**:
+   `sources`, `sections_path`, `markdown_path` (the company Markdown filings'
+   inventory and paths; `DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS`). No
+   central-bank row carries them. A `.env` that sets that variable explicitly
+   keeps its own list: add the three keys there. `sync-metadata
+   --include-links` now also removes them from points that carry them.

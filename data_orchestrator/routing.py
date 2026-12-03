@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from rag_engine.chunking import SUPPORTED_EXTENSIONS
+from rag_engine.store import CollectionLayout
 from vault_contract import is_bad_local_path
 
 from .config import get_path
@@ -62,8 +63,19 @@ def model_tag(model_name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", last).strip("-")
 
 
-def collection_name(corpus: str, model_name: str | None = None, version: int = 1) -> str:
-    """Headless collection naming owned by the orchestrator: {corpus}-{tag}-v{n}."""
+def collection_name(corpus: str, model_name: str | None = None, version: int | None = None) -> str:
+    """Headless collection naming owned by the orchestrator: {corpus}-{tag}-v{n}.
+
+    ``version`` None -> the route's ``collection_version`` (1 for a corpus
+    without a route): ``company`` -> ``company-e5b-v2``, ``central-bank`` ->
+    ``central-bank-e5b-v1``. An explicit version wins; it must be an integer
+    >= 1 (``ValueError``).
+    """
+    if version is None:
+        route = ROUTING.get(corpus)
+        version = 1 if route is None else route.collection_version
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise ValueError(f"collection version must be an integer >= 1, got {version!r}")
     return f"{corpus}-{model_tag(model_name or embedding_model_name())}-v{version}"
 
 
@@ -158,10 +170,22 @@ def supported_extensions(mimes) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class CorpusRoute:
-    """Declarative routing for one corpus."""
+    """Declarative routing for one corpus.
+
+    ``collection_version`` is the ``v<n>`` of the corpus's default collection
+    name (:func:`collection_name`). ``layout`` is the engine's
+    ``CollectionLayout`` of that collection (named dense + sparse vectors,
+    quantisation; ``core.prepare_collection`` creates and checks it), ``None``
+    for one unnamed dense vector. ``section_doc_types`` are the doc types whose
+    documents are Markdown cut by section (a ``sections_path`` sidecar),
+    chunked per section rather than as one file.
+    """
 
     corpus: str
     root_env_key: str  # .env key holding this machine's corpus data root
+    collection_version: int = 1
+    layout: CollectionLayout | None = None
+    section_doc_types: tuple[str, ...] = ()
 
 ROUTING: dict[str, CorpusRoute] = {
     # Contract: local_path is relative to the corpus data root, the directory
@@ -171,11 +195,75 @@ ROUTING: dict[str, CorpusRoute] = {
         corpus="central-bank",
         root_env_key="CB_CORPUS_ROOT",
     ),
+    # The 10-Ks as dated Markdown cut by section (company-corpus artefact
+    # "markdown"), in the hybrid collection company-e5b-v2: dense e5 vectors
+    # plus sparse BM25, int8 quantisation, payload on disk (the engine's
+    # CollectionLayout defaults). v1 held the PDFs, single vector.
     "company": CorpusRoute(
         corpus="company",
         root_env_key="COMPANY_CORPUS_ROOT",
+        collection_version=2,
+        layout=CollectionLayout(),
+        section_doc_types=("A1",),
     ),
 }
+
+
+# Exhibit sections of a company filing that are stored as Markdown but not
+# embedded: EX-31 and EX-32 (certifications, the same boilerplate in every
+# filing) and EX-10 (material contracts, embedded later; Marc 2026-12-02).
+SKIP_EXHIBIT_TYPES_ENV = "DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES"
+DEFAULT_SKIPPED_EXHIBIT_TYPES: tuple[str, ...] = ("EX-31", "EX-32", "EX-10")
+#: The value of the setting that skips no exhibit.
+SKIP_NONE = "NONE"
+# An EDGAR exhibit type, upper-cased: EX- then letters, digits, dots, hyphens
+# or parentheses (EX-10, EX-10.1, EX-99.A, EX-3(I)), not ending with a dot.
+_EXHIBIT_TYPE = re.compile(r"EX-[0-9A-Z][0-9A-Z.()-]*(?<!\.)")
+
+
+def skipped_exhibit_types(environ=None) -> tuple[str, ...]:
+    """The exhibit types whose sections are not embedded.
+
+    ``DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES`` (comma list) from ``environ``
+    (default: the process environment, at call time). Unset or blank -> the
+    default ``EX-31,EX-32,EX-10``; ``none`` (any case) -> no type. Entries are
+    trimmed and upper-cased (EDGAR types are upper case); blank entries and
+    repeats are dropped (order kept). Raises ``ValueError`` naming the variable
+    on a list with no entry, or with an entry that is not an exhibit type
+    (``EX-`` then letters, digits, ``.``, ``-``, ``(``, ``)``; no space, no
+    trailing dot): a typo would otherwise skip nothing, silently.
+    A section is skipped by :func:`is_skipped_section`.
+    """
+    environ = os.environ if environ is None else environ
+    raw = environ.get(SKIP_EXHIBIT_TYPES_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_SKIPPED_EXHIBIT_TYPES
+    if raw.strip().upper() == SKIP_NONE:
+        return ()
+    types: list[str] = []
+    for part in raw.split(","):
+        entry = part.strip().upper()
+        if entry and entry not in types:
+            types.append(entry)
+    if not types:
+        raise ValueError(f"{SKIP_EXHIBIT_TYPES_ENV}={raw!r} lists no exhibit type "
+                         "(leave it unset for the default, 'none' to skip none)")
+    bad = [entry for entry in types if not _EXHIBIT_TYPE.fullmatch(entry)]
+    if bad:
+        raise ValueError(f"{SKIP_EXHIBIT_TYPES_ENV}: {', '.join(repr(b) for b in bad)} "
+                         "is not an exhibit type (expected e.g. EX-10, EX-99.1)")
+    return tuple(types)
+
+
+def is_skipped_section(name: str, skipped: tuple[str, ...]) -> bool:
+    """Whether the section ``name`` is one of the exhibit types ``skipped``.
+
+    A section is skipped when its name (trimmed, upper-cased) equals an entry
+    or starts with the entry followed by a dot: with ``EX-10``, ``EX-10`` and
+    ``EX-10.1`` are skipped, ``EX-101`` (XBRL) and ``EX-10A`` are not.
+    """
+    key = name.strip().upper()
+    return any(key == entry or key.startswith(entry + ".") for entry in skipped)
 
 
 class BadLocalPath(ValueError):

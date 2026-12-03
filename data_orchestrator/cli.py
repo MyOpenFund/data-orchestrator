@@ -46,11 +46,20 @@ from pathlib import Path
 
 from . import config, policy
 from .core import (
-    Ledger, SourceItem, run_ingest, IngestStats, engine_settings, interrupted_stats, source_label,
+    Ledger, SourceItem, run_ingest, IngestStats, engine_settings, interrupted_stats,
+    payload_indexes, source_label,
 )
 from .payload import dropped_extra_keys
-from .routing import collection_name, supported_mime_types
+from .routing import ROUTING, collection_name, skipped_exhibit_types, supported_mime_types
 from .sources import cb_corpus as cb_corpus_source
+
+
+def _route_layout(corpus: str | None):
+    """The collection layout of ``corpus``'s route (``None``: one unnamed
+    vector, or a corpus without a route). The corpus decides it, whatever
+    ``--collection`` names."""
+    route = ROUTING.get(corpus) if corpus is not None else None
+    return None if route is None else route.layout
 
 
 def state_dir() -> Path:
@@ -613,6 +622,9 @@ def main(argv: list[str] | None = None) -> int:
         # DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS: every payload is built
         # with it, so a bad value is refused here, not once per document.
         dropped_extra_keys()
+        # DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES: a typo would skip nothing,
+        # silently; refused here like the other settings.
+        skipped_exhibit_types()
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -733,6 +745,14 @@ def main(argv: list[str] | None = None) -> int:
         collection = args.collection or collection_name(args.corpus)
         if args.count_only:
             return _count_vault_source(args, collection)
+        if _route_layout(args.corpus) is not None:
+            # Refused before any vault or Qdrant work: the run would create
+            # or check the hybrid collection, then fail every document.
+            print(f"error: vault --corpus {args.corpus}: collection '{collection}' has a "
+                  "hybrid layout (named dense and sparse vectors); the per-document "
+                  "ingestion writes single-vector points and cannot fill it. It is "
+                  "written by the plan / embed / load stages.", file=sys.stderr)
+            return 2
         return _run_vault_source(args, collection)
 
     if args.source == "probe":
@@ -823,6 +843,7 @@ def main(argv: list[str] | None = None) -> int:
             settings=args.engine_settings,
             guard=(None if vault_conn is None else
                    _lock_guard(vault_mod, vault_conn, collection, f"{args.source} ingestion")),
+            layout=_route_layout(args.corpus),
         )
         elapsed = time.time() - t0
         _print_summary(stats, elapsed)
@@ -958,9 +979,14 @@ def _sync_metadata(args) -> int:
     store = build_store(settings)
     _print_qdrant_target(getattr(store, "host", None), getattr(store, "port", None))
 
+    # The route's layout decides the indexes (core.payload_indexes): None
+    # keeps the engine's default list and the call as it always was.
+    layout = _route_layout(args.corpus)
+    indexes = None if layout is None else payload_indexes(layout)
     if args.create_indexes:
         try:
-            created = store.ensure_payload_indexes(collection)
+            created = (store.ensure_payload_indexes(collection) if indexes is None
+                       else store.ensure_payload_indexes(collection, indexes))
         except Exception as exc:  # noqa: BLE001 — a clean fatal line, never a traceback
             print(f"error: fatal: {type(exc).__name__}: {exc}{_sync_advice(exc, collection)}",
                   file=sys.stderr)
@@ -988,9 +1014,7 @@ def _sync_metadata(args) -> int:
         # against it would read them as removed.
         vault_mod.require_contract_schema(conn)
         schema = sm.payload_schema(store, collection)
-        from rag_engine.schema import PAYLOAD_INDEXES
-
-        missing = [f for f, _kind in PAYLOAD_INDEXES if f not in schema]
+        missing = [f for f, _kind in payload_indexes(layout) if f not in schema]
         if missing:
             print(f"  payload indexes missing: {', '.join(missing)} ("
                   + ("created before any correction" if args.write
@@ -1014,7 +1038,7 @@ def _sync_metadata(args) -> int:
             limit=args.limit,
             page_size=args.page_size or sm.DEFAULT_PAGE_SIZE,
             doc_batch=args.doc_batch or sm.DEFAULT_DOC_BATCH,
-            on_progress=progress, guard=guard, schema=schema,
+            on_progress=progress, guard=guard, schema=schema, indexes=indexes,
         )
     except Exception as exc:  # noqa: BLE001 — a clean fatal line, never a traceback
         print(f"error: fatal: {type(exc).__name__}: {exc}{_sync_advice(exc, collection)}",
@@ -1103,6 +1127,7 @@ def _run_vault_source(args, collection: str) -> int:
             limit=args.limit, on_progress=_make_progress(args.progress_every),
             on_target=_print_qdrant_target, settings=args.engine_settings,
             guard=_lock_guard(vault_mod, conn, collection, "vault ingestion"),
+            layout=_route_layout(args.corpus),
         )
         _print_summary(stats)
 

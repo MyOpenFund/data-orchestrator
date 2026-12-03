@@ -149,7 +149,8 @@ the `vault` source:
    | `DATA_ORCHESTRATOR_LOG_LEVEL` | optional, level of the log lines the CLI sends to stderr (this package's and the engine's: model loaded, collection created, a text file with invalid bytes, …): `DEBUG`, `INFO` (default), `WARNING`, `ERROR`, `CRITICAL`; anything else is an error (exit 2) |
    | `DATA_ORCHESTRATOR_STATE_DIR` | optional, where the `--no-vault` file ledger and run reports are written; defaults to `<repo>/state` (`~` is expanded) |
    | `DATA_ORCHESTRATOR_SUPPORTED_MIME_TYPES` | optional comma list narrowing the types the vault selection offers to the engine (default: every type the pinned engine reads; see [Supported document types](#supported-document-types)); a type the engine cannot read is an error (exit 2) |
-   | `DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS` | optional comma list of the keys of the vault's `extra` (and of a manifest row's fields outside the vault's columns) left out of every payload by design, silently and without being counted (default `html_path,alt_urls,alt_source_urls,local_path,pdf_path,text_path,primary_path,submission_path`: a path on the producer's machine, other addresses of the document, paths in the corpus, the last four the company corpus's other artefacts; see [Qdrant payload](#qdrant-payload)). `none` drops no key; unset or blank is the default. A vault column (`title`, `document_url`, `date_precision`, `date_kind`, `entity_scheme`, `entity_value`, ...: the column always wins) or a key the engine writes or derives itself is refused (`pdf_url` and `bank_code`, former column names, are ordinary keys of `extra` since the contract's transition cleanup and may be named; the `cb_corpus` disk source refuses a manifest row carrying either, `legacy_key`), as is a list with no entry (exit 2) |
+   | `DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS` | optional comma list of the keys of the vault's `extra` (and of a manifest row's fields outside the vault's columns) left out of every payload by design, silently and without being counted (default `html_path,alt_urls,alt_source_urls,local_path,pdf_path,text_path,primary_path,submission_path,sources,sections_path,markdown_path`: a path on the producer's machine, other addresses of the document, paths in the corpus, then the company corpus's other artefacts, the inventory of a filing's EDGAR documents (`sources`, kept in the vault) and the paths of its Markdown and sidecar; see [Qdrant payload](#qdrant-payload)). `none` drops no key; unset or blank is the default. A vault column (`title`, `document_url`, `date_precision`, `date_kind`, `entity_scheme`, `entity_value`, ...: the column always wins) or a key the engine writes or derives itself is refused (`pdf_url` and `bank_code`, former column names, are ordinary keys of `extra` since the contract's transition cleanup and may be named; the `cb_corpus` disk source refuses a manifest row carrying either, `legacy_key`), as is a list with no entry (exit 2) |
+   | `DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES` | optional comma list of the exhibit types of a company filing whose sections are stored as Markdown but **not embedded** (default `EX-31,EX-32,EX-10`: the certifications, the same boilerplate in every filing, and the material contracts, embedded later). A section is skipped when its name equals an entry or starts with the entry and a dot: with `EX-10`, `EX-10` and `EX-10.1` are skipped, `EX-101` (XBRL) is not. Entries are trimmed and upper-cased (`ex-31` is `EX-31`); blank entries and repeats are dropped. `none` skips no exhibit; unset or blank is the default. An entry that is not an exhibit type (`EX-` then letters, digits, `.`, `-`, `(`, `)`; no space, no trailing dot: `EX 10`, `Item 7`, `EX-10.`) or a list with no entry is an error (exit 2), since a typo would otherwise skip nothing, silently. See [Collections](#collections--embedding-model) |
    | `DATA_ORCHESTRATOR_DEGRADED_FAILURE_RATIO` | optional plain decimal in `[0, 1]`, default `0.10` (see [Run reports](#run-reports-and-exit-codes)); anything else is an error (exit 2) |
    | `DATA_ORCHESTRATOR_REPORT_DOC_IDS` | optional whole number >= 0, default `20`: how many `doc_id`s of the documents skipped, never read, a run report names per kind (`bad_local_path_doc_ids`, `refused_contract_doc_ids`; the counts beside them are always whole; `0` names none). Anything else is an error (exit 2) |
 
@@ -320,8 +321,13 @@ them, and
 data-orchestrator vault --corpus company
 ```
 
-ingests the vault's selection into `company-e5b-v1`, reading each file under
-`COMPANY_CORPUS_ROOT`. The payload is the vault row's
+ingested the vault's selection into `company-e5b-v1` (the PDFs, one unnamed
+vector) until the company route moved to the hybrid collection
+`company-e5b-v2` (see [Collections](#collections--embedding-model)). That
+collection is not written by the per-document ingestion: `vault --corpus
+company` now exits 2 before any work, naming it (`--count-only` still
+counts the selection); the plan / embed / load stages write it. Files are
+read under `COMPANY_CORPUS_ROOT`. The payload is the vault row's
 ([Qdrant payload](#qdrant-payload)), `entity_scheme` / `entity_value` and the
 company extras (`cik`, `sec_form`, `accession`, `company`, `ticker`, ...)
 included. The former disk connector (`data-orchestrator company`, the
@@ -642,6 +648,27 @@ model's dimension. An existing collection is checked before any document and
 refused when it is anything else: another dimension, named vectors, or **a
 distance other than cosine**.
 
+**Per-corpus routes** (`routing.ROUTING`). Each corpus's route gives the
+`v<n>` of its default collection and its layout:
+
+| corpus | default collection | layout | section doc types |
+|---|---|---|---|
+| `central-bank` | `central-bank-e5b-v1` | one unnamed cosine vector | none |
+| `company` | `company-e5b-v2` | hybrid: the engine's `CollectionLayout()` (named dense vector `dense`, sparse BM25 vector `bm25` with IDF, int8 scalar quantisation kept in RAM, original vectors, payload and sparse index on disk) | `A1` (10-K Markdown cut by section, with its `sections_path` sidecar) |
+
+`--collection` changes the name, never the layout: the corpus decides it.
+`core.prepare_collection` creates or checks a collection with its route's
+layout before anything is written: a hybrid collection then gets the company
+payload indexes (`rag_engine.store.COMPANY_INDEXES`: `doc_id`,
+`entity_value`, `doc_type`, `sec_form`, `section`, `section_kind`,
+`language`, `date`, `date_start`, `date_end`, `accepted_at`, `year`), and
+`sync-metadata` reads and creates that list on it. A `company-e5b-v2` that
+exists as one unnamed vector is refused (`CollectionMismatchError ...: use
+another --collection`), as is the single-vector path into a hybrid
+collection. The exhibit sections of a filing named by
+`DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES` (default `EX-31`, `EX-32`, `EX-10`)
+are stored in the Markdown but not embedded.
+
 ## Qdrant payload
 
 Every chunk's Qdrant point carries:
@@ -666,8 +693,11 @@ before the contract may still hold one (2,294 central-bank rows have
 `extra` whose value is null is left out (not counted, even a reserved one). The keys of `extra` named by
 `DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS` (default `html_path`, a path on
 the producer's machine; `alt_urls` and `alt_source_urls`, lists of other
-addresses of the document; `local_path`) are **dropped by design**: never
-sent, never counted as reserved keys. The `cb_corpus` disk source builds the
+addresses of the document; `local_path`; the company corpus's artefact paths
+`pdf_path`, `text_path`, `primary_path`, `submission_path`, `sections_path`,
+`markdown_path`; and `sources`, the inventory of a filing's EDGAR documents,
+which stays in the vault) are **dropped by design**: never sent, never
+counted as reserved keys. The `cb_corpus` disk source builds the
 same payload from the manifest (see [its section](#cb_corpus--the-central-bank-corpus)).
 Points ingested before the links were sent (no `document_url`, an
 `html_path`) are aligned by `sync-metadata --include-links`.
@@ -809,7 +839,8 @@ write but the stated rows ([SYNC-METADATA.md](SYNC-METADATA.md#after-the-documen
 or blank column removes the key) and the keys of `extra` dropped by design
 (`DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS`, default `html_path`,
 `alt_urls`, `alt_source_urls`, `local_path`, `pdf_path`, `text_path`,
-`primary_path`, `submission_path`): an ingestion never sends these,
+`primary_path`, `submission_path`, `sources`, `sections_path`,
+`markdown_path`): an ingestion never sends these,
 so they are expected absent and removed from the points that still carry
 them, the way an absent owned key is removed. They appear in the summary and
 the CSV like the other keys (a list as JSON). A document written for its
@@ -837,7 +868,10 @@ seven of schema v1, the two date ones), then corrects the points: the
 order of the rag-engine README, which states that creating the two indexes
 before the points have their interval is safe (in `auto` mode a search keeps
 the legacy condition on `date` as a second way in, so a half-upgraded
-collection loses no document). `--create-indexes` does only that step and
+collection loses no document). On a collection whose route has a hybrid
+layout (`--corpus company`) the list is the company one instead
+(`rag_engine.store.COMPANY_INDEXES`, see
+[Collections](#collections--embedding-model)). `--create-indexes` does only that step and
 exits, for an operator who wants it separate, or for a collection in Qdrant's
 strict mode without an index on `doc_id` (there the reads themselves are
 refused). A dry run never creates anything; it says which indexes are

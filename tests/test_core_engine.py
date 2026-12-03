@@ -17,6 +17,8 @@ from data_orchestrator.core import (
     SourceItem,
     engine_settings,
     ingest_item,
+    payload_indexes,
+    prepare_collection,
     run_ingest,
     split_reserved_keys,
 )
@@ -1091,3 +1093,129 @@ def test_a_payload_doc_id_other_than_the_item_s_fails_that_document(tmp_path):
     stats = run_ingest([bad, same], collection="c", store=store, embedder=FakeEmbedder())
     assert (stats.docs_error, stats.docs_ingested) == (1, 1)
     assert {p.payload["doc_id"] for p in store.client.points} == {"same"}
+
+
+# ---------------------------------------------------------------------------
+# The company route's hybrid collection (company-e5b-v2): the guard with the
+# route's layout, the company payload indexes, and the per-document path that
+# cannot write it.
+# ---------------------------------------------------------------------------
+def _company_layout():
+    from data_orchestrator.routing import ROUTING
+
+    return ROUTING["company"].layout
+
+
+class _IndexSpy:
+    """Records ``ensure_payload_indexes`` calls of a store (qdrant-client's
+    local mode keeps no payload index, so the call is what is checked)."""
+
+    def __init__(self, store, monkeypatch):
+        self.calls = []
+        real = store.ensure_payload_indexes
+
+        def spy(collection, indexes=None):
+            self.calls.append((collection, indexes))
+            return real(collection, indexes)
+
+        monkeypatch.setattr(store, "ensure_payload_indexes", spy)
+
+
+def test_payload_indexes_of_a_layout_collection_are_the_company_ones():
+    from rag_engine.schema import PAYLOAD_INDEXES
+    from rag_engine.store import COMPANY_INDEXES
+
+    assert payload_indexes(None) == PAYLOAD_INDEXES
+    assert payload_indexes(_company_layout()) == COMPANY_INDEXES
+    assert {"doc_id", "date", "section", "accepted_at"} <= {f for f, _ in COMPANY_INDEXES}
+
+
+def test_guard_refuses_single_vector_collection_for_company(monkeypatch):
+    """A company-e5b-v2 that exists as one unnamed vector (created by a run of
+    the per-document path, or by hand) is refused before any write: no point,
+    no index, no change to the collection."""
+    store, client = _memory_store()
+    client.create_collection(
+        collection_name="company-e5b-v2",
+        vectors_config=models.VectorParams(size=DIM, distance=models.Distance.COSINE))
+    client.upsert("company-e5b-v2", points=[models.PointStruct(id=1, vector=[0.1] * DIM,
+                                                                 payload={"doc_id": "x"})])
+    spy = _IndexSpy(store, monkeypatch)
+    with pytest.raises(CollectionMismatchError, match=r"use another --collection$"):
+        prepare_collection(store, "company-e5b-v2", DIM, layout=_company_layout())
+    assert spy.calls == []
+    assert client.count("company-e5b-v2").count == 1
+    vectors = client.get_collection("company-e5b-v2").config.params.vectors
+    assert (vectors.size, vectors.distance) == (DIM, models.Distance.COSINE)
+
+
+def _local_store(tmp_path):
+    """The engine's real store over qdrant-client's local mode, as
+    ``QdrantStore.local`` makes it (a hybrid layout is checked there without
+    the settings local mode does not keep: quantisation, on-disk placement)."""
+    store = QdrantStore.local(tmp_path / "qdrant")
+    return store, store.client
+
+
+def test_prepare_collection_creates_the_hybrid_layout_and_the_company_indexes(
+        tmp_path, monkeypatch):
+    from rag_engine.store import COMPANY_INDEXES
+
+    store, client = _local_store(tmp_path)
+    spy = _IndexSpy(store, monkeypatch)
+    layout = _company_layout()
+    prepare_collection(store, "company-e5b-v2", DIM, layout=layout)
+    store.check_collection("company-e5b-v2", DIM, layout=layout)  # raises on a mismatch
+    params = client.get_collection("company-e5b-v2").config.params
+    assert set(params.vectors) == {layout.dense} and set(params.sparse_vectors) == {layout.sparse}
+    assert spy.calls == [("company-e5b-v2", COMPANY_INDEXES)]
+    # a second call finds the collection as it should be
+    prepare_collection(store, "company-e5b-v2", DIM, layout=layout)
+
+
+def test_prepare_collection_refuses_a_hybrid_collection_of_another_dimension(tmp_path):
+    store, _client = _local_store(tmp_path)
+    prepare_collection(store, "company-e5b-v2", DIM, layout=_company_layout())
+    with pytest.raises(CollectionMismatchError, match=r"use another --collection$"):
+        prepare_collection(store, "company-e5b-v2", DIM * 2, layout=_company_layout())
+
+
+def test_prepare_collection_without_layout_is_the_single_vector_path(monkeypatch):
+    """layout=None: the call the central-bank run has always made,
+    ``ensure_collection(name, dim)`` (no layout argument), and no index."""
+    log = []
+    store = FakeStore(log)  # its ensure_collection takes no layout argument
+    spy = _IndexSpy(store, monkeypatch)
+    prepare_collection(store, "c", DIM)
+    assert store.ensured == [("c", DIM)] and spy.calls == [] and log == []
+
+
+def test_the_single_vector_path_refuses_a_hybrid_collection(tmp_path):
+    """The central-bank path (no layout) into a hybrid collection: the
+    engine's guard refuses it before any document."""
+    store, client = _local_store(tmp_path)
+    prepare_collection(store, "company-e5b-v2", DIM, layout=_company_layout())
+    log = []
+    with pytest.raises(CollectionMismatchError, match=r"use another --collection$"):
+        run_ingest([_md_item(tmp_path)], collection="company-e5b-v2",
+                   ledger=RecordingLedger(log), store=store, embedder=FakeEmbedder())
+    assert log == [] and client.count("company-e5b-v2").count == 0
+
+
+def test_run_ingest_refuses_a_layout_before_any_work(tmp_path, monkeypatch):
+    """The per-document path writes one unnamed vector per point: it cannot
+    fill a hybrid collection. Refused before the store, the embedder or the
+    collection are touched."""
+    import data_orchestrator.core as core
+
+    monkeypatch.setattr(core, "build_store", lambda s: pytest.fail("store built"))
+    monkeypatch.setattr(core, "build_embedder", lambda s: pytest.fail("embedder built"))
+    log = []
+    with pytest.raises(ValueError, match=r"company-e5b-v2.*hybrid layout"):
+        run_ingest([_md_item(tmp_path)], collection="company-e5b-v2",
+                   ledger=RecordingLedger(log), settings=Settings(), layout=_company_layout())
+    store, embedder = FakeStore(log), FakeEmbedder()
+    with pytest.raises(ValueError, match="hybrid"):
+        run_ingest([_md_item(tmp_path)], collection="company-e5b-v2", store=store,
+                   embedder=embedder, settings=Settings(), layout=_company_layout())
+    assert log == [] and store.ensured == [] and embedder.calls == []

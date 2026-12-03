@@ -892,3 +892,37 @@ def test_the_ledger_joins_its_documents_on_the_corpus_and_the_doc_id():
     sm.ledger_rows(conn, CORPUS, COLLECTION)
     sql = [s for s, _p in conn.executed if "FROM rag_ingestions r" in s][0]
     assert "LEFT JOIN documents d ON d.corpus = r.corpus AND d.doc_id = r.doc_id" in sql
+
+
+# ---------------------------------------------------------------------------
+# The company route's collection (hybrid layout) has the company indexes
+# (rag_engine.store.COMPANY_INDEXES); the central-bank call is unchanged.
+# ---------------------------------------------------------------------------
+def test_cli_create_indexes_of_the_company_route_are_the_company_ones(cli_env, capsys,
+                                                                      monkeypatch):
+    from rag_engine.store import COMPANY_INDEXES
+
+    store, _conn = cli_env
+    calls = []
+    monkeypatch.setattr(store, "ensure_payload_indexes",
+                        lambda c, indexes=None: calls.append((c, indexes)) or ["section"])
+    assert cli.main(["sync-metadata", "--corpus", "company", "--create-indexes"]) == 0
+    assert calls == [("company-e5b-v2", COMPANY_INDEXES)]
+    assert "Payload indexes created on 'company-e5b-v2': section" in capsys.readouterr().out
+
+
+def test_run_sync_reads_and_creates_the_indexes_it_is_given(tmp_path):
+    from rag_engine.store import COMPANY_INDEXES
+
+    calls = []
+
+    class Recording(QdrantStore):
+        def ensure_payload_indexes(self, collection, indexes=None):
+            calls.append((collection, indexes))
+            return ["section"]
+
+    store = Recording(client=QdrantClient(":memory:"), settings=Settings())
+    store.ensure_collection(COLLECTION, 4)
+    stats, _ = run(LedgerConn([]), store, tmp_path, write=True, indexes=COMPANY_INDEXES)
+    assert "accepted_at" in stats.indexes_missing and "corpus" not in stats.indexes_missing
+    assert calls == [(COLLECTION, COMPANY_INDEXES)]

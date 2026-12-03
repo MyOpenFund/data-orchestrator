@@ -311,6 +311,8 @@ def test_include_html_no_longer_exists():
     ("DATA_ORCHESTRATOR_SUPPORTED_MIME_TYPES", "text/html"),
     ("DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS", "title"),
     ("DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS", ","),
+    ("DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES", "EX 10"),
+    ("DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES", ","),
 ])
 def test_bad_policy_env_fails_before_any_work(monkeypatch, capsys, argv, key, value):
     monkeypatch.setenv(key, value)
@@ -1743,3 +1745,49 @@ def test_bad_local_paths_past_the_degraded_ratio_degrade_the_run(monkeypatch, tm
     (rep,) = reports
     assert (rep["outcome"], rep["exit_code"]) == ("degraded", 3)
     assert rep["totals"]["docs_failed"] == 0 and rep["docs_bad_local_path"] == 2
+
+
+# ---------------------------------------------------------------------------
+# The company route is the hybrid collection company-e5b-v2: the per-document
+# path (run_ingest -> ingest_document) writes single-vector points, so an
+# ingest run of that corpus is refused before any work; the plan / embed /
+# load stages write it.
+# ---------------------------------------------------------------------------
+def test_a_vault_ingest_run_of_the_company_corpus_is_refused_before_any_work(
+        monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("COMPANY_CORPUS_ROOT", str(tmp_path))
+    _forbid_any_work(monkeypatch)
+    assert cli.main(["vault", "--corpus", "company"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error:") and "company-e5b-v2" in err and "hybrid" in err
+
+
+def test_the_company_count_only_still_runs(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("COMPANY_CORPUS_ROOT", str(tmp_path))
+    _fake_vault(monkeypatch, tmp_path, [])
+    assert cli.main(["vault", "--corpus", "company", "--count-only"]) == 0
+    assert "hybrid" not in capsys.readouterr().err
+
+
+def test_run_ingest_gets_the_layout_of_the_corpus_route(monkeypatch, tmp_path):
+    """A disk source run under --corpus company hands the route's layout to
+    run_ingest (which refuses it); central-bank hands none."""
+    seen = []
+
+    def fake_run_ingest(items, *, collection, **kwargs):
+        seen.append((collection, kwargs.get("layout", "missing")))
+        from data_orchestrator.core import IngestStats
+        return IngestStats()
+
+    monkeypatch.setattr(cli, "run_ingest", fake_run_ingest)
+    monkeypatch.setenv("DATA_ORCHESTRATOR_EMBEDDING_MODEL", "intfloat/multilingual-e5-base")
+    monkeypatch.setenv("DATA_ORCHESTRATOR_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("CB_CORPUS_ROOT", str(tmp_path))
+    (tmp_path / "raw").mkdir()
+    (tmp_path / "manifest").mkdir()
+    (tmp_path / "manifest" / "us.jsonl").write_text("", encoding="utf-8")
+    cli.main(["cb_corpus", "--no-vault"])
+    cli.main(["cb_corpus", "--no-vault", "--root", str(tmp_path), "--corpus", "company"])
+    from data_orchestrator.routing import ROUTING
+    assert seen == [("central-bank-e5b-v1", None),
+                    ("company-e5b-v2", ROUTING["company"].layout)]
