@@ -1493,6 +1493,11 @@ def _print_stage_summary(command: str, stats, elapsed: float | None = None) -> N
         print(f"  spools rewritten : {stats.spools_rewritten}")
     if command == "load":
         print(f"  no spool         : {stats.docs_no_spool}")
+        if stats.spools_not_removed:
+            print(f"warning: {len(stats.spools_not_removed)} spool(s) loaded and recorded but "
+                  "not deleted (delete them by hand):", file=sys.stderr)
+            for doc_id, message in stats.spools_not_removed[:10]:
+                print(f"    - {doc_id}: {message}", file=sys.stderr)
     print(f"  errors           : {stats.docs_failed}")
     print(f"  chunks           : {stats.chunks}")
     print(f"  coverage lines   : {stats.coverage_lines} checked, {stats.coverage_missing} missing")
@@ -1542,6 +1547,7 @@ def _stage_report(command: str, stats, started_at: str, *, corpus: str, ratio: f
         totals["spools_rewritten"] = stats.spools_rewritten
     if command == "load":
         totals["docs_no_spool"] = stats.docs_no_spool
+        totals["spools_not_removed"] = len(stats.spools_not_removed)
     if command == "plan":
         totals["docs_refused_plan"] = len(refused_plan)
     sources = [{"source_code": code, **counts} for code, counts in sorted(stats.by_source.items())]
@@ -1573,6 +1579,8 @@ def _stage_report(command: str, stats, started_at: str, *, corpus: str, ratio: f
         report["failed_doc_ids"] = [doc_id for doc_id, _ in stats.errors[:limit]]
     if stats.refused_coverage:
         report["refused_coverage_doc_ids"] = [d for d, _ in stats.refused_coverage[:limit]]
+    if stats.spools_not_removed:
+        report["spools_not_removed_doc_ids"] = [d for d, _ in stats.spools_not_removed[:limit]]
     if refused_plan:
         report["docs_refused_plan"] = len(refused_plan)
         report["refused_plan_doc_ids"] = [doc_id for doc_id, _ in refused_plan[:limit]]
@@ -1733,6 +1741,10 @@ def _run_load(args, route, collection: str) -> int:
     items = _read_work_for(args)
     if isinstance(items, int):
         return items
+    if not Path(args.spool).expanduser().is_dir():   # a mistyped --spool would load nothing, ok
+        print(f"error: --spool {args.spool} does not exist or is not a directory",
+              file=sys.stderr)
+        return 2
     started_at = datetime.now(timezone.utc).isoformat()
     settings = args.engine_settings
     identity = stages.settings_identity(settings)

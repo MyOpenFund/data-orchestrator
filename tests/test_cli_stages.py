@@ -288,6 +288,37 @@ def test_load_upserts_records_and_deletes_the_spools(env, capsys):
     assert any("pg_try_advisory_lock_shared" in sql for sql, _ in env.conn.executed)
 
 
+def test_load_without_the_spool_directory_is_a_usage_error(env, monkeypatch, capsys):
+    """A mistyped --spool would otherwise count every filing as having no spool, exit 0."""
+    import data_orchestrator.vault as vault_mod
+
+    _plan(env)
+    monkeypatch.setattr(vault_mod, "connect", lambda: pytest.fail("connected"))
+    rc = cli.main(["load", "--work", str(env.work), "--spool", str(env.tmp / "sppol")])
+    assert rc == 2 and "sppol" in capsys.readouterr().err
+
+
+def test_load_reports_a_spool_it_could_not_delete(env, monkeypatch, capsys):
+    from pathlib import Path
+
+    _plan(env)
+    _embed(env)
+    real = Path.unlink
+
+    def unlink(self, *a, **k):
+        if self.name == "d1.npz":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    rc = cli.main(["load", "--work", str(env.work), "--spool", str(env.spool)])
+    err = capsys.readouterr().err
+    assert rc == 0 and "d1" in err and "not deleted" in err
+    (rep,) = env.reports
+    assert rep["totals"]["spools_not_removed"] == 1
+    assert rep["spools_not_removed_doc_ids"] == ["d1"]
+
+
 def test_load_keep_spool_flag(env):
     _plan(env)
     _embed(env)

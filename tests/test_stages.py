@@ -766,6 +766,30 @@ def test_a_load_that_raises_midway_marks_nothing_keeps_the_spool_and_the_rerun_c
     assert not any(spool_dir.iterdir())
 
 
+def test_an_undeletable_spool_is_reported_not_fatal(corpus_root, spool_dir, store, monkeypatch):
+    """The filing is loaded and recorded; a spool that cannot be deleted afterwards is named,
+    and the next run (which skips the filing, already in the ledger) goes on too."""
+    items = [_item(corpus_root, "d1"), _item(corpus_root, "d2")]
+    _embed(items, corpus_root, spool_dir)
+    real = Path.unlink
+
+    def unlink(self, *a, **k):
+        if self.name == "d1.npz":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    ledger = MemoryLedger()
+    stats = _load(items, spool_dir, store, ledger)
+    assert (stats.docs_done, stats.docs_failed) == (2, 0)
+    assert [m[0] for m in ledger.marks] == ["d1", "d2"]
+    assert [d for d, _ in stats.spools_not_removed] == ["d1"]
+    assert "Permission denied" in stats.spools_not_removed[0][1]
+    again = _load(items, spool_dir, store, ledger)
+    assert (again.docs_skipped, again.docs_failed) == (2, 0)
+    assert [d for d, _ in again.spools_not_removed] == ["d1"]
+
+
 def test_a_ledger_failure_leaves_the_spool_for_the_next_run(corpus_root, spool_dir, store):
     items = [_item(corpus_root, "d1")]
     _embed(items, corpus_root, spool_dir)

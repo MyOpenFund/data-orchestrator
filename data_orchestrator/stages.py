@@ -534,6 +534,9 @@ class StageStats:
     #: embed: ``{BM25 terms of a chunk: chunks}`` over the spools written or kept
     #: (:func:`bm25_term_count`), the measure ``RAG_ENGINE_SPARSE_AVG_LEN`` is set from.
     bm25_terms: dict = field(default_factory=dict)
+    #: load: ``(doc_id, error)`` of a spool that could not be deleted once its filing was
+    #: loaded and recorded (reported, never a failure: the filing is in).
+    spools_not_removed: list = field(default_factory=list)
 
     @property
     def bm25_chunks(self) -> int:
@@ -902,7 +905,7 @@ def load_work(
                 stats.docs_skipped += 1
                 stats.bump(item.payload)
                 if not keep_spool:
-                    _remove_spool(spool_dir, item.doc_id)
+                    _remove_spool(spool_dir, item.doc_id, stats)
                 if on_progress:
                     on_progress(stats, item, "skip-resume")
                 continue
@@ -955,8 +958,8 @@ def load_work(
                 if on_progress:
                     on_progress(stats, item, "error")
                 continue
-            if not keep_spool:
-                path.unlink(missing_ok=True)
+            if not keep_spool:   # loaded and recorded: a spool left behind is only reported
+                _remove_spool(spool_dir, item.doc_id, stats)
             stats.chunks += n
             stats.coverage_lines += int(points.coverage.get("lines", 0))
             stats.coverage_missing += int(points.coverage.get("missing", 0))
@@ -976,11 +979,16 @@ def load_work(
     return stats
 
 
-def _remove_spool(spool_dir: Path, doc_id: str) -> None:
+def _remove_spool(spool_dir: Path, doc_id: str, stats: StageStats) -> None:
+    """Delete the spool of a filing already loaded and recorded; an ``OSError`` is recorded
+    in ``stats.spools_not_removed``, never raised (the next run skips the filing by the ledger
+    and tries again)."""
     try:
         spool_path(spool_dir, doc_id).unlink(missing_ok=True)
     except ValueError:
         pass
+    except OSError as exc:
+        stats.spools_not_removed.append((doc_id, f"{type(exc).__name__}: {exc}"))
 
 
 # ---------------------------------------------------------------------------
