@@ -263,8 +263,37 @@ def test_production_chunking_is_v2_keeping_short_chunks():
     options = stages.production_chunking()
     # The override is in the label, so the identity, the spools and the ledger record it.
     assert options == dataclasses.replace(ChunkingOptions.v2(), min_chunk_word_count=0,
-                                          version="v2+min_words=0")
-    assert options.version == "v2+min_words=0"
+                                          version="v2+min_words=0+year_row_alone")
+    assert options.version == "v2+min_words=0+year_row_alone"
+
+
+#: Every field of the production cut, as the label "v2+min_words=0+year_row_alone" names it
+#: (rag-engine 0.3.1). A rag-engine release that changes a default of ``ChunkingOptions.v2()``
+#: changes the cut under the same label, and spools or collections of the two cuts would mix
+#: unnoticed: this test fails first, so the label is renamed with the new cut.
+PRODUCTION_CUT = {
+    "context_header": True,
+    "context_max_tokens": 120,
+    "hard_max_chunk_word_count": 400,
+    "max_chunk_token_count": 480,
+    "max_chunk_word_count": 200,
+    "max_headers_to_use": "h4",
+    "min_chunk_word_count": 0,
+    "overlap_tokens": 32,
+    "repeat_first_row_when_blank_header": True,
+    "repeat_head_max_rows": 3,
+    "repeat_head_max_tokens": 120,
+    "repeat_year_row_alone": True,
+    "table_rows_per_chunk": None,
+    "year_row_label_max_chars": 48,
+    "year_row_label_max_words": 6,
+}
+
+
+def test_the_production_label_names_one_cut():
+    fields = dataclasses.asdict(stages.production_chunking())
+    assert fields.pop("version") == "v2+min_words=0+year_row_alone"
+    assert fields == PRODUCTION_CUT, "the cut changed: rename PRODUCTION_CHUNKING with it"
 
 
 # ---------------------------------------------------------------------------
@@ -510,7 +539,7 @@ def test_embed_without_vault_or_qdrant(monkeypatch, corpus_root, spool_dir):
     stats = _embed([_item(corpus_root, "d1")], corpus_root, spool_dir)
     assert (stats.docs_seen, stats.docs_done, stats.docs_failed) == (1, 1, 0)
     points, meta = read_spool(stages.spool_path(spool_dir, "d1"))
-    assert meta["doc_id"] == "d1" and meta["chunking"] == "v2+min_words=0"
+    assert meta["doc_id"] == "d1" and meta["chunking"] == "v2+min_words=0+year_row_alone"
     assert meta["model_revision"] == FAKE_REV   # the revision the embedder loaded
     assert meta["sparse_parameters"] == FakeSparse().parameters
     assert meta["model"] == SPEC.name
@@ -675,7 +704,7 @@ def test_load_marks_ledger_and_deletes_spool(corpus_root, spool_dir, store):
     assert [m[0] for m in ledger.marks] == ["d1", "d2"]
     _doc_id, chunks, payload = ledger.marks[0]
     assert chunks > 0
-    assert payload["chunking"] == "v2+min_words=0"
+    assert payload["chunking"] == "v2+min_words=0+year_row_alone"
     assert payload["sparse"] == "Qdrant/bm25@" + "f" * 40
     assert payload["source_code"] == "sec"
     assert payload["coverage"]["chunks"] == chunks
@@ -1138,7 +1167,7 @@ def test_settings_identity_records_the_requested_revision():
 
     identity = stages.settings_identity(Settings(model_name="intfloat/multilingual-e5-base"))
     assert identity.model_revision == ONNX_MODELS["intfloat/multilingual-e5-base"].revision
-    assert identity.chunking == "v2+min_words=0"
+    assert identity.chunking == "v2+min_words=0+year_row_alone"
     with pytest.raises(stages.UnpinnedModelError, match="some/other-model"):
         stages.require_pinned(stages.settings_identity(
             Settings(model_name="some/other-model", model_dim=8)))
@@ -1180,4 +1209,4 @@ def test_pipeline_refuses_an_embedder_at_another_revision_than_the_identity(tmp_
 def test_embedding_version_names_chunking_and_sparse_model():
     identity = _identity()
     assert stages.embedding_version(identity) == (
-        "e5-prefixes-v1+chunking-v2+min_words=0+Qdrant/bm25@" + "f" * 7)
+        "e5-prefixes-v1+chunking-v2+min_words=0+year_row_alone+Qdrant/bm25@" + "f" * 7)

@@ -16,8 +16,10 @@ keywords = ["rag", "ingestion", "qdrant", "embeddings", "central-bank"]
 # distribution myopenfund-rag-engine since 0.3.0), pinned by commit: the engine
 # decides point ids, payloads and where documents are cut, so a new commit is
 # taken on purpose, with tests/test_engine_parity.py and tests/test_routing.py
-# (supported extensions) as the guards. The commit pinned today is the merge
-# commit of rag-engine PR #16, the 0.3.0 release (the hybrid collection layout,
+# (supported extensions) as the guards. The commit pinned today is the head of
+# rag-engine PR #17, 0.3.1 (a table's years row repeated alone when its head does
+# not fit; to move to the merge commit of #17 once Marc has merged it), on top of
+# the 0.3.0 release (the hybrid collection layout,
 # section points, coverage gate, BM25 encoder and spool of the company corpus,
 # the torch passage revision pinned to the onnx query side's commit, a
 # section's own source url). Its `ingest` extra brings the
@@ -37,7 +39,7 @@ keywords = ["rag", "ingestion", "qdrant", "embeddings", "central-bank"]
 dependencies = [
     "psycopg2-binary>=2.9",
     "vault-contract @ git+https://github.com/MyOpenFund/vault@71ccba88a643ccfbe2b2fcdd26ded9d53fd2bee7#subdirectory=contract",
-    "myopenfund-rag-engine[ingest,onnx,torch] @ git+https://github.com/MyOpenFund/rag-engine@747424399f92c86d6d4e4b816483dcbb11a53cb3",
+    "myopenfund-rag-engine[ingest,onnx,torch] @ git+https://github.com/MyOpenFund/rag-engine@87922f742fe666446960a3059c13c5821405b93b",
 ]
 
 [project.optional-dependencies]
