@@ -161,3 +161,16 @@ def test_nothing_imports_the_engine_fork():
         if "eigenmind" in path.read_text(encoding="utf-8").lower():
             hits.append(str(path.relative_to(repo_root)))
     assert hits == []
+
+
+def test_the_mit_license_file_ships_with_the_package():
+    """The MIT licence is declared the way rag-engine and the vault packages
+    declare it (PEP 639: an SPDX string plus ``license-files``), and the file
+    it names is in the repo with the MIT text, so it lands in the wheel."""
+    project = _load_pyproject()["project"]
+    assert project["license"] == "MIT"
+    assert project["license-files"] == ["LICENSE"]
+    repo_root = Path(__file__).resolve().parents[1]
+    text = (repo_root / "LICENSE").read_text(encoding="utf-8")
+    assert text.startswith("MIT License\n")
+    assert "Permission is hereby granted, free of charge" in text
