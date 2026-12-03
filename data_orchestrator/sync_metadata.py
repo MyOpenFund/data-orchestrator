@@ -400,8 +400,8 @@ def run_sync(
     already read it (it is then not read again).
 
     ``indexes`` are the collection's payload indexes, ``(field, kind)`` pairs
-    (``core.payload_indexes`` of the route's layout: the company route's
-    hybrid collection has ``rag_engine.store.COMPANY_INDEXES``). ``None`` is
+    (:func:`collection_indexes`: a hybrid collection has
+    ``rag_engine.store.COMPANY_INDEXES``). ``None`` is
     rag-engine's ``PAYLOAD_INDEXES``, read and created as before.
 
     ``guard()`` is called before each batch is read and before each document

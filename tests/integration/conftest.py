@@ -284,7 +284,7 @@ def insert_documents(pg_url, rows):
 
 def write_text_pdf(path):
     """A 2-page PDF with a real text layer (has_text_layer=True, page_count=2)."""
-    import fitz  # pymupdf, a dependency of chunknorris (rag-engine[ingest])
+    import fitz  # pymupdf, a dependency of chunknorris (myopenfund-rag-engine[ingest])
 
     path.parent.mkdir(parents=True, exist_ok=True)
     doc = fitz.open()
