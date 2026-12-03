@@ -76,10 +76,13 @@ DROP_EXTRA_KEYS_ENV = "DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS"
 #: ``local_path`` (a path in the corpus, never a reader's concern), and the
 #: company corpus's paths of its other artefacts, ``pdf_path``, ``text_path``,
 #: ``primary_path``, ``submission_path`` (extras of its rows; paths in the
-#: corpus too).
+#: corpus too), and its Markdown filings' ``sources`` (the inventory of every
+#: EDGAR document of the filing: it stays in the vault), ``sections_path`` and
+#: ``markdown_path`` (the sidecar's and the Markdown's paths in the corpus).
 DEFAULT_DROP_EXTRA_KEYS: tuple[str, ...] = ("html_path", "alt_urls", "alt_source_urls",
                                             "local_path", "pdf_path", "text_path",
-                                            "primary_path", "submission_path")
+                                            "primary_path", "submission_path",
+                                            "sources", "sections_path", "markdown_path")
 #: The value of the setting that drops no key.
 DROP_NONE = "none"
 

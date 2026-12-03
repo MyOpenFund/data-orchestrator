@@ -16,7 +16,36 @@ ENV = "DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS"
 def test_the_default_drops_the_producer_paths_and_the_alternative_urls():
     assert pl.dropped_extra_keys() == ("html_path", "alt_urls", "alt_source_urls", "local_path",
                                        "pdf_path", "text_path", "primary_path",
-                                       "submission_path")
+                                       "submission_path", "sources", "sections_path",
+                                       "markdown_path")
+
+
+def test_sources_never_in_payload(monkeypatch):
+    """A company filing's inventory (``sources``: every EDGAR document of the
+    filing) and its artefact paths stay in the vault's ``extra``: by default
+    none of them reaches a Qdrant point, and none is counted as dropped.
+    ``accepted_at`` and ``markdown_sha256`` are payload like any extra."""
+    monkeypatch.delenv(ENV, raising=False)
+    row = {
+        "doc_id": "cf0e49e6e176a851", "corpus": "company", "source_code": "sec",
+        "doc_type": "A1", "local_path": "raw/0000320193/A1/2024/cf0e49e6e176a851.md",
+        "extra": {
+            "sources": [{"sequence": 1, "type": "10-K", "name": "aapl-20240928.htm",
+                         "url": "https://www.sec.gov/x.htm", "size": 1, "kept": "markdown"}],
+            "sections_path": "raw/0000320193/A1/2024/cf0e49e6e176a851.sections.json",
+            "markdown_path": "raw/0000320193/A1/2024/cf0e49e6e176a851.md",
+            "markdown_sha256": "0" * 64,
+            "accepted_at": "2024-11-01T06:01:36-04:00",
+        },
+    }
+    payload, dropped = pl.row_to_payload(row)
+    assert not {"sources", "sections_path", "markdown_path"} & set(payload)
+    assert payload["accepted_at"] == "2024-11-01T06:01:36-04:00"
+    assert payload["markdown_sha256"] == "0" * 64
+    assert dropped == ()
+    payload, _ = pl.manifest_row_to_payload({**{k: v for k, v in row.items() if k != "extra"},
+                                             **row["extra"]}, "company")
+    assert not {"sources", "sections_path", "markdown_path"} & set(payload)
 
 
 @pytest.mark.parametrize("raw,expected", [
