@@ -1334,7 +1334,17 @@ without a key) and `DATA_ORCHESTRATOR_IT_QDRANT_KEYED` (`host:port` of a
 throwaway Qdrant started with `QDRANT__SERVICE__API_KEY=it-key-not-a-secret`
 and `QDRANT__SERVICE__READ_ONLY_API_KEY=it-ro-key-not-a-secret`). The suite
 deletes every collection of both Qdrants: never point them at one that holds
-data.
+data. One exception: `tests/integration/test_company_stages_e2e.py` (embed
+and load with the real BM25 encoder and e5 tokenizer) creates and deletes a
+collection of its own only. It needs `DATA_ORCHESTRATOR_IT_MODEL_CACHE` (a
+model cache with, or able to fetch, the pinned `Qdrant/bm25` files and the e5
+`tokenizer.json`; skipped without it) and, for its run of real filings,
+`DATA_ORCHESTRATOR_IT_COMPANY_CORPUS` (a company-corpus 0.6.0 data root;
+`DATA_ORCHESTRATOR_IT_COMPANY_LIMIT` filings, default 5):
+
+```bash
+DATA_ORCHESTRATOR_IT_QDRANT=localhost:6533 DATA_ORCHESTRATOR_IT_MODEL_CACHE=~/models DATA_ORCHESTRATOR_IT_COMPANY_CORPUS=~/company-corpus-data python -m pytest -m integration -q -s tests/integration/test_company_stages_e2e.py
+```
 
 Integration tests spin up throwaway containers via `docker run` (skipped
 automatically if Docker is unavailable and the variables above are unset): `postgres:16` and
