@@ -1368,7 +1368,10 @@ collection of its own only. It needs `DATA_ORCHESTRATOR_IT_MODEL_CACHE` (a
 model cache with, or able to fetch, the pinned `Qdrant/bm25` files and the e5
 `tokenizer.json`; skipped without it) and, for its run of real filings,
 `DATA_ORCHESTRATOR_IT_COMPANY_CORPUS` (a company-corpus 0.6.0 data root;
-`DATA_ORCHESTRATOR_IT_COMPANY_LIMIT` filings, default 5):
+`DATA_ORCHESTRATOR_IT_COMPANY_LIMIT` filings, default 5). CI sets
+`DATA_ORCHESTRATOR_IT_MODEL_CACHE` (an `actions/cache` keyed on
+`pyproject.toml`, about 17 MB fetched on a cold cache) and no corpus, so it
+runs the synthetic filings and the BM25 term-count check, not the real ones:
 
 ```bash
 DATA_ORCHESTRATOR_IT_QDRANT=localhost:6533 DATA_ORCHESTRATOR_IT_MODEL_CACHE=~/models DATA_ORCHESTRATOR_IT_COMPANY_CORPUS=~/company-corpus-data python -m pytest -m integration -q -s tests/integration/test_company_stages_e2e.py

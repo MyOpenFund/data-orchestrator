@@ -111,6 +111,7 @@ def test_embed_then_load_into_a_real_hybrid_collection(tmp_path, tools, target):
 
     embedded = _embed(items, root, spool, sparse, tokenizer)
     assert (embedded.docs_done, embedded.docs_refused_coverage, embedded.docs_failed) == (2, 0, 0)
+    assert embedded.bm25_chunks == embedded.chunks and embedded.bm25_terms_mean > 0
     ledger = MemoryLedger()
     loaded = _load(items, spool, store, name, ledger, identity)
     assert (loaded.docs_done, loaded.docs_failed) == (2, 0)
@@ -146,6 +147,23 @@ def test_embed_then_load_into_a_real_hybrid_collection(tmp_path, tools, target):
     assert refused.docs_failed == 1 and "sparse_parameters" in refused.errors[0][1]
     assert (spool / "d3.npz").exists()
     assert store.count(name) == loaded.chunks
+
+
+def test_the_bm25_term_count_is_fastembed_s_own(tools):
+    """``stages.bm25_term_count`` reads back, from the real encoder's passage vectors, the
+    number of terms fastembed counted (its tokenizer, stopwords and stemmer: private API,
+    read here only to check the measure)."""
+    from fastembed.common.utils import remove_non_alphanumeric
+
+    _settings, sparse, _tokenizer = tools
+    bm25 = sparse._model.model
+    texts = [ITEM1, ITEM4, ITEM7, EX31, TABLE, "", "the and of",
+             " ".join(["Revenue grew in fiscal year 2025 and cloud revenue grew again."] * 40)]
+    vectors = sparse.encode_passages(texts)
+    for text, vector in zip(texts, vectors):
+        expected = len(bm25._stem(bm25.tokenizer.tokenize(remove_non_alphanumeric(text))))
+        assert stages.bm25_term_count(vector.indices, vector.values,
+                                      sparse.parameters) == expected, text[:40]
 
 
 def _real_items(root: Path, limit: int):
@@ -186,6 +204,26 @@ def test_real_filings_pass_the_coverage_gate_and_load(tmp_path, tools, target):
     loaded = _load(items, spool, store, name, MemoryLedger(), identity, keep_spool=True)
     t2 = time.time()
     assert loaded.docs_done == len(items) and store.count(name) == embedded.chunks
+    # Spec 5.9: an exhibit's points cite its own document; document_url stays the primary.
+    points = []
+    offset = None
+    while True:
+        page, offset = store.client.scroll(name, limit=500, offset=offset, with_payload=True)
+        points += page
+        if offset is None:
+            break
+    for item in items:
+        sidecar = json.loads((root / item.sections_path).read_text(encoding="utf-8"))
+        urls = {s["name"]: s["url"] or None for s in sidecar["sources"]}
+        by_section = {s["name"]: urls.get(s.get("source")) for s in sidecar["sections"]}
+        for point in (p for p in points if p.payload["doc_id"] == item.doc_id):
+            own = by_section[point.payload["section"]]
+            assert point.payload.get("source_url") == (own or item.payload.get("source_url"))
+            assert point.payload.get("document_url") == item.payload.get("document_url")
+    exhibits = [p for p in points if p.payload["section_kind"] == "exhibit"]
+    assert all(p.payload["source_url"] != p.payload.get("document_url") for p in exhibits)
     print(f"\nreal filings: {len(items)}, chunks {embedded.chunks}, coverage lines "
           f"{embedded.coverage_lines} (missing {embedded.coverage_missing}), spool "
-          f"{sizes / 1e6:.1f} MB, embed {t1 - t0:.1f}s (fake dense), load {t2 - t1:.1f}s")
+          f"{sizes / 1e6:.1f} MB, embed {t1 - t0:.1f}s (fake dense), load {t2 - t1:.1f}s, "
+          f"BM25 terms per chunk mean {embedded.bm25_terms_mean:.1f} median "
+          f"{embedded.bm25_terms_median:g}")
