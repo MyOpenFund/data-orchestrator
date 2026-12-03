@@ -790,6 +790,59 @@ def test_an_undeletable_spool_is_reported_not_fatal(corpus_root, spool_dir, stor
     assert [d for d, _ in again.spools_not_removed] == ["d1"]
 
 
+class PartialStore(FlakyStore):
+    """A store whose ``upsert`` writes the first point of the failing filing, then raises."""
+
+    def upsert(self, collection, points, batch_size=None):
+        points = list(points)
+        if not self.failed and points and points[0].payload["doc_id"] == self._fail_doc:
+            self.failed = True
+            self._store.upsert(collection, points[:1], batch_size=batch_size)
+            raise ConnectionError("Qdrant went away mid-batch")
+        return self._store.upsert(collection, points, batch_size=batch_size)
+
+
+def test_a_load_that_fails_after_part_of_a_filing_is_written_completes_on_rerun(
+        corpus_root, spool_dir, store):
+    """Points already in, no record: the spool is kept, and the rerun upserts the whole spool
+    (deterministic ids), leaving exactly its points, one record, and no spool."""
+    items = [_item(corpus_root, "d1"), _item(corpus_root, "d2")]
+    _embed(items, corpus_root, spool_dir)
+    spooled, _ = read_spool(stages.spool_path(spool_dir, "d2"))
+    assert len(spooled.ids) > 1
+    ledger = MemoryLedger()
+    partial = PartialStore(store, "d2")
+    stats = _load(items, spool_dir, partial, ledger)
+    assert (stats.docs_done, stats.docs_failed) == (1, 1)
+    assert "mid-batch" in stats.errors[0][1]
+    d2 = [p for p in _points(store) if p.payload["doc_id"] == "d2"]
+    assert len(d2) == 1                                     # a partial filing in Qdrant
+    assert [m[0] for m in ledger.marks] == ["d1"]
+    assert stages.spool_path(spool_dir, "d2").exists()
+    again = _load(items, spool_dir, partial, ledger)
+    assert (again.docs_skipped, again.docs_done, again.docs_failed) == (1, 1, 0)
+    d2 = [p for p in _points(store) if p.payload["doc_id"] == "d2"]
+    assert sorted(p.id for p in d2) == sorted(spooled.ids)
+    assert [m[0] for m in ledger.marks] == ["d1", "d2"]
+    assert not any(spool_dir.iterdir())
+
+
+def test_the_point_in_time_fields_reach_the_spool_and_qdrant(corpus_root, spool_dir, store):
+    """Spec review focus: ``accepted_at`` (with its offset), ``date_start`` and ``date_end``
+    are on every spooled point and every loaded one."""
+    accepted = "2025-07-30T16:06:19-04:00"
+    item = _item(corpus_root, "d1", accepted_at=accepted, date_precision="day")
+    _embed([item], corpus_root, spool_dir)
+    points, _ = read_spool(stages.spool_path(spool_dir, "d1"))
+    expected = {"accepted_at": accepted, "date": "2025-07-30",
+                "date_start": "2025-07-30T00:00:00Z", "date_end": "2025-07-30T00:00:00Z"}
+    for payload in points.payloads:
+        assert {k: payload.get(k) for k in expected} == expected
+    _load([item], spool_dir, store, MemoryLedger())
+    loaded = _points(store)
+    assert loaded and all({k: p.payload.get(k) for k in expected} == expected for p in loaded)
+
+
 def test_a_ledger_failure_leaves_the_spool_for_the_next_run(corpus_root, spool_dir, store):
     items = [_item(corpus_root, "d1")]
     _embed(items, corpus_root, spool_dir)
