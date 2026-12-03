@@ -257,14 +257,21 @@ def skipped_exhibit_types(environ=None) -> tuple[str, ...]:
     return tuple(types)
 
 
+# The suffix company-corpus gives the n-th exhibit of a repeated type (EX-10#2).
+_REPEAT_SUFFIX = re.compile(r"#[0-9]+$")
+
+
 def is_skipped_section(name: str, skipped: tuple[str, ...]) -> bool:
     """Whether the section ``name`` is one of the exhibit types ``skipped``.
 
     A section is skipped when its name (trimmed, upper-cased) equals an entry
     or starts with the entry followed by a dot: with ``EX-10``, ``EX-10`` and
-    ``EX-10.1`` are skipped, ``EX-101`` (XBRL) and ``EX-10A`` are not.
+    ``EX-10.1`` are skipped, ``EX-101`` (XBRL) and ``EX-10A`` are not. The
+    ``#<n>`` company-corpus appends to the n-th exhibit of a repeated type
+    (``EX-10#2``, ``EX-31.1#2``) is left out first: such a section is skipped
+    as its type is.
     """
-    key = name.strip().upper()
+    key = _REPEAT_SUFFIX.sub("", name.strip().upper())
     return any(key == entry or key.startswith(entry + ".") for entry in skipped)
 
 

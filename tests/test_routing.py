@@ -246,6 +246,17 @@ def test_skip_exhibits_prefix_rule(name, skipped):
     assert routing.is_skipped_section(name, types) is skipped
 
 
+@pytest.mark.parametrize("name,skipped", [
+    ("EX-10#2", True), ("EX-10.1#2", True), ("EX-31.1#3", True), ("EX-32#12", True),
+    ("EX-101#2", False), ("EX-13#2", False), ("EX-10A#2", False),
+])
+def test_skip_exhibits_a_repeated_type_is_skipped_like_the_first(name, skipped):
+    """company-corpus names the n-th exhibit of a repeated type ``<TYPE>#<n>``
+    (``EX-10#2``, docs/FILINGS_MARKDOWN.md): it is skipped as its type is."""
+    types = routing.skipped_exhibit_types({})
+    assert routing.is_skipped_section(name, types) is skipped
+
+
 @pytest.mark.parametrize("raw,expected", [
     ("", ("EX-31", "EX-32", "EX-10")),
     ("   ", ("EX-31", "EX-32", "EX-10")),
