@@ -75,9 +75,16 @@ def target(qdrant_addr):
         client.delete_collection(name)
 
 
+def _fake_dense():
+    """The engine's ``FakeEmbedder`` at the revision ``make_embedder`` requests for e5."""
+    embedder = FakeEmbedder(SPEC)
+    embedder.model_revision = stages.dense_model_revision(MODEL)
+    return embedder
+
+
 def _embed(items, root, spool, sparse, tokenizer):
     return stages.embed_work(items, corpus_root=root, spool_dir=spool,
-                             embedder=FakeEmbedder(SPEC), sparse=sparse,
+                             embedder=_fake_dense(), sparse=sparse,
                              options=stages.production_chunking(), tokenizer=tokenizer,
                              skip=SKIP)
 

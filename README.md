@@ -421,7 +421,7 @@ the stages.
   skipped (its leftover spool removed); no spool: counted (`docs_no_spool`);
   else the spool is upserted (`rag_engine.spool.load_spool`), then the filing
   is recorded in `rag_ingestions` (chunk count; `embedding_version`
-  `e5-prefixes-v1+chunking-v2+Qdrant/bm25@<revision, 7 digits>`), then the
+  `e5-prefixes-v1+chunking-v2+min_words=0+Qdrant/bm25@<revision, 7 digits>`), then the
   spool is deleted unless `--keep-spool` / `DATA_ORCHESTRATOR_KEEP_SPOOL`.
   **Any error before the record means not loaded**: no record, the spool is
   kept, the filing is named, and the next run loads it again (point ids are
@@ -430,9 +430,17 @@ the stages.
   collection lock is checked before each filing, as in an ingest run.
 
 **The collection records what its vectors depend on**: the dense model and
-its revision, the chunking profile and the BM25 parameters (model, revision,
-language, `k`, `b`, `avg_len`, token length), in the Qdrant collection's
-metadata (key `data_orchestrator_identity`). The first `load` records the
+the revision the embed host requested it at, the chunking profile and the BM25
+parameters (model, revision, language, `k`, `b`, `avg_len`, token length), in
+the Qdrant collection's metadata (key `data_orchestrator_identity`). The dense
+revision is the embedder's own `model_revision`: rag-engine's torch backend
+loads `intfloat/multilingual-e5-base` at the commit its ONNX query side is
+pinned to (`rag_engine.embedding.ONNX_MODELS`), so two embed hosts load the
+same snapshot whatever the Hub's `main` is. Only the commit is pinned (the
+torch weight files are not hashed as the ONNX ones are). A model the engine
+does not pin (no revision, or a branch name) cannot define a collection:
+`embed` and `--pipeline` exit 2 before any work. The chunking is recorded as
+`v2+min_words=0` (the v2 profile and its override). The first `load` records the
 load host's settings once a spool matches them; from then on a spool is
 loaded only if it carries the recorded values: a spool embedded with another
 `RAG_ENGINE_SPARSE_AVG_LEN` (a GPU host whose `.env` differs, say) is refused

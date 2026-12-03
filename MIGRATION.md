@@ -551,7 +551,7 @@ merged. Four things change for an existing installation:
    commands `data-orchestrator plan`, `embed` and `load`, or `vault --corpus
    company --pipeline` (the three on one host; README, "Company filings:
    plan, embed, load"). Their `rag_ingestions` rows carry the
-   `embedding_version` `e5-prefixes-v1+chunking-v2+Qdrant/bm25@<7 digits>`
+   `embedding_version` `e5-prefixes-v1+chunking-v2+min_words=0+Qdrant/bm25@<7 digits>`
    (the central-bank rows keep `e5-prefixes-v1`).
    `vault --corpus company --collection company-e5b-v1` is refused too: the
    legacy v1 collection is frozen, no run extends it any more; so is a disk

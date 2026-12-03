@@ -35,6 +35,8 @@ LAYOUT = CollectionLayout()
 DIM = 8
 SPEC = ModelSpec(name="fake/e5", dim=DIM, passage_prefix="passage: ", query_prefix="query: ")
 SKIP = ("EX-31", "EX-32", "EX-10")
+#: The commit the fake dense model is "loaded" at (a real embedder's ``model_revision``).
+FAKE_REV = "a" * 40
 
 ITEM1 = ("# Item 1. Business\n\nContoso builds cloud software for small businesses and sells it "
          "by subscription through partners in many countries.\n\n")
@@ -42,6 +44,13 @@ ITEM4 = "# Item 4. Mine Safety Disclosures\n\nNot applicable.\n\n"   # short: ne
 ITEM7 = ("# Item 7. Management's Discussion and Analysis\n\nRevenue grew 12 % in fiscal year 2025, "
          "driven by cloud services and by the new analytics suite.\n\n")
 EX31 = "# EX-31.1 — Certification\n\nI, Jane Doe, certify that I have reviewed this report.\n"
+
+
+def _fake(spec=SPEC, revision=FAKE_REV):
+    """The engine's ``FakeEmbedder`` at a pinned revision, as ``make_embedder`` gives one."""
+    embedder = FakeEmbedder(spec)
+    embedder.model_revision = revision
+    return embedder
 
 
 class FakeTokenizer:
@@ -162,15 +171,16 @@ def spool_dir(tmp_path):
 def _embed(items, corpus_root, spool_dir, *, embedder=None, sparse=None, options=None, **kw):
     return stages.embed_work(
         items, corpus_root=corpus_root, spool_dir=spool_dir,
-        embedder=embedder or FakeEmbedder(SPEC), sparse=sparse or FakeSparse(),
+        embedder=embedder or _fake(), sparse=sparse or FakeSparse(),
         options=options or stages.production_chunking(), tokenizer=FakeTokenizer(),
         skip=SKIP, **kw)
 
 
 def _identity(sparse=None):
     return stages.CollectionIdentity(
-        model=SPEC.name, model_revision=stages.dense_model_revision(SPEC.name),
-        chunking="v2", sparse_parameters=(sparse or FakeSparse()).parameters)
+        model=SPEC.name, model_revision=FAKE_REV,
+        chunking=stages.production_chunking().version,
+        sparse_parameters=(sparse or FakeSparse()).parameters)
 
 
 def _load(items, spool_dir, store, ledger, *, identity=None, **kw):
@@ -217,8 +227,10 @@ def test_filing_title_of_needs_company_and_form(missing):
 
 def test_production_chunking_is_v2_keeping_short_chunks():
     options = stages.production_chunking()
-    assert options == dataclasses.replace(ChunkingOptions.v2(), min_chunk_word_count=0)
-    assert options.version == "v2"
+    # The override is in the label, so the identity, the spools and the ledger record it.
+    assert options == dataclasses.replace(ChunkingOptions.v2(), min_chunk_word_count=0,
+                                          version="v2+min_words=0")
+    assert options.version == "v2+min_words=0"
 
 
 # ---------------------------------------------------------------------------
@@ -421,7 +433,8 @@ def test_embed_without_vault_or_qdrant(monkeypatch, corpus_root, spool_dir):
     stats = _embed([_item(corpus_root, "d1")], corpus_root, spool_dir)
     assert (stats.docs_seen, stats.docs_done, stats.docs_failed) == (1, 1, 0)
     points, meta = read_spool(stages.spool_path(spool_dir, "d1"))
-    assert meta["doc_id"] == "d1" and meta["chunking"] == "v2"
+    assert meta["doc_id"] == "d1" and meta["chunking"] == "v2+min_words=0"
+    assert meta["model_revision"] == FAKE_REV   # the revision the embedder loaded
     assert meta["sparse_parameters"] == FakeSparse().parameters
     assert meta["model"] == SPEC.name
     assert stats.chunks == len(points.ids) > 0
@@ -444,7 +457,7 @@ def test_embed_writes_section_points_with_the_title_and_skips_exhibits(corpus_ro
 def test_embed_resumes_and_rewrites_bad_spool(corpus_root, spool_dir):
     items = [_item(corpus_root, "d1"), _item(corpus_root, "d2")]
     _embed(items, corpus_root, spool_dir)
-    embedder = FakeEmbedder(SPEC)
+    embedder = _fake()
     again = _embed(items, corpus_root, spool_dir, embedder=embedder)
     assert (again.docs_skipped, again.docs_done, embedder.calls) == (2, 0, [])
 
@@ -453,7 +466,7 @@ def test_embed_resumes_and_rewrites_bad_spool(corpus_root, spool_dir):
     bad.write_bytes(bad.read_bytes()[:100])
     with pytest.raises(SpoolError):
         read_spool(bad)
-    embedder = FakeEmbedder(SPEC)
+    embedder = _fake()
     third = _embed(items, corpus_root, spool_dir, embedder=embedder)
     assert (third.docs_skipped, third.docs_done, third.spools_rewritten) == (1, 1, 1)
     read_spool(bad)  # whole again
@@ -559,7 +572,7 @@ def test_load_marks_ledger_and_deletes_spool(corpus_root, spool_dir, store):
     assert [m[0] for m in ledger.marks] == ["d1", "d2"]
     _doc_id, chunks, payload = ledger.marks[0]
     assert chunks > 0
-    assert payload["chunking"] == "v2"
+    assert payload["chunking"] == "v2+min_words=0"
     assert payload["sparse"] == "Qdrant/bm25@" + "f" * 40
     assert payload["source_code"] == "sec"
     assert payload["coverage"]["chunks"] == chunks
@@ -792,7 +805,7 @@ def test_pipeline_equals_three_stages(tmp_path, corpus_root):
                             doc_types=("A1",), year_min=2016, year_max=2025, limit=None)
     stages.write_work(tmp_path / "work-a.jsonl", work)
     stages.embed_work(stages.read_work(tmp_path / "work-a.jsonl"), corpus_root=corpus_root,
-                      spool_dir=tmp_path / "spool-a", embedder=FakeEmbedder(SPEC),
+                      spool_dir=tmp_path / "spool-a", embedder=_fake(),
                       sparse=FakeSparse(), options=stages.production_chunking(),
                       tokenizer=FakeTokenizer(), skip=SKIP, ingestion_date=when)
     stages.load_work(stages.read_work(tmp_path / "work-a.jsonl"), spool_dir=tmp_path / "spool-a",
@@ -805,7 +818,7 @@ def test_pipeline_equals_three_stages(tmp_path, corpus_root):
     result = stages.run_pipeline(
         _conn(rows), corpus=CORPUS, collection=COLLECTION, doc_types=("A1",), year_min=2016,
         year_max=2025, limit=None, work_path=tmp_path / "work-b.jsonl",
-        spool_dir=tmp_path / "spool-b", corpus_root=corpus_root, embedder=FakeEmbedder(SPEC),
+        spool_dir=tmp_path / "spool-b", corpus_root=corpus_root, embedder=_fake(),
         sparse=FakeSparse(), options=stages.production_chunking(), tokenizer=FakeTokenizer(),
         skip=SKIP, store=store_b, layout=LAYOUT, ledger=ledger_b, identity=_identity(), dim=DIM,
         ingestion_date=when)
@@ -824,7 +837,7 @@ def test_pipeline_refuses_settings_that_differ_from_the_collection_before_embedd
     items = [_item(corpus_root, "d1")]
     _embed(items, corpus_root, tmp_path / "s0")
     _load(items, tmp_path / "s0", store, MemoryLedger())
-    embedder = FakeEmbedder(SPEC)
+    embedder = _fake()
     with pytest.raises(stages.CollectionIdentityError):
         stages.run_pipeline(
             _conn([_row("d2")]), corpus=CORPUS, collection=COLLECTION, doc_types=("A1",),
@@ -848,15 +861,90 @@ def test_sparse_parameters_of_the_settings_have_the_encoder_keys():
     assert isinstance(params["k"], float) and isinstance(params["token_max_length"], int)
 
 
-def test_dense_model_revision_is_the_pinned_one_or_unpinned():
+def test_dense_model_revision_is_the_one_make_embedder_requests(monkeypatch):
+    """The load host's expected dense revision is what the engine's torch factory passes for
+    each model (the onnx query side's commit for a table model of the same repository, None
+    otherwise), so that settings and spools agree without loading the model."""
+    import rag_engine.embedding as engine_embedding
+    from rag_engine.config import Settings
     from rag_engine.embedding import ONNX_MODELS
 
+    requested = {}
+
+    class Recorder:
+        def __init__(self, spec, **kwargs):
+            requested[spec.name] = kwargs.get("revision")
+
+    monkeypatch.setattr(engine_embedding, "TorchEmbedder", Recorder)
+    names = [*ONNX_MODELS, "some/other-model"]
+    for name in names:
+        engine_embedding.make_embedder(Settings(model_name=name, model_dim=8))
+        assert stages.dense_model_revision(name) == requested[name], name
     pinned = ONNX_MODELS["intfloat/multilingual-e5-base"].revision
     assert stages.dense_model_revision("intfloat/multilingual-e5-base") == pinned
-    assert stages.dense_model_revision("some/other-model") == "unpinned"
+    assert stages.dense_model_revision("INTFLOAT/multilingual-e5-base") == pinned
+    assert stages.dense_model_revision("some/other-model") is None
+
+
+@pytest.mark.parametrize("revision", [None, "main", "A" * 40, "a" * 39, 42])
+def test_embed_refuses_a_dense_revision_that_is_not_a_commit(corpus_root, spool_dir, revision):
+    """A branch name or no revision must never define a collection: embed stops before any
+    filing, with nothing written and no encoder call."""
+    embedder = _fake(revision=revision)
+    sparse = FakeSparse()
+    with pytest.raises(stages.UnpinnedModelError, match="40"):
+        _embed([_item(corpus_root, "d1")], corpus_root, spool_dir, embedder=embedder,
+               sparse=sparse)
+    assert embedder.calls == [] and sparse.calls == 0
+    assert not spool_dir.exists() or not any(spool_dir.iterdir())
+
+
+def test_settings_identity_records_the_requested_revision():
+    from rag_engine.config import Settings
+    from rag_engine.embedding import ONNX_MODELS
+
+    identity = stages.settings_identity(Settings(model_name="intfloat/multilingual-e5-base"))
+    assert identity.model_revision == ONNX_MODELS["intfloat/multilingual-e5-base"].revision
+    assert identity.chunking == "v2+min_words=0"
+    with pytest.raises(stages.UnpinnedModelError, match="some/other-model"):
+        stages.require_pinned(stages.settings_identity(
+            Settings(model_name="some/other-model", model_dim=8)))
+
+
+def test_load_never_records_an_identity_whose_revision_is_not_a_commit(corpus_root, spool_dir,
+                                                                       store):
+    """Defence in depth: a spool written by hand at a branch name matches an identity at that
+    branch, but the collection refuses to record it (nothing written)."""
+    from rag_engine.spool import write_spool
+
+    _embed([_item(corpus_root, "d1")], corpus_root, spool_dir)
+    path = stages.spool_path(spool_dir, "d1")
+    points, meta = read_spool(path)
+    write_spool(path, points, doc_id="d1", model=meta["model"], model_revision="main",
+                chunking=meta["chunking"], sparse_parameters=meta["sparse_parameters"],
+                layout=LAYOUT, dim=DIM)
+    identity = dataclasses.replace(_identity(), model_revision="main")
+    with pytest.raises(stages.CollectionIdentityError, match="main"):
+        _load([_item(corpus_root, "d1")], spool_dir, store, MemoryLedger(), identity=identity)
+    assert stages.recorded_identity(store, COLLECTION) is None
+    assert store.count(COLLECTION) == 0
+
+
+def test_pipeline_refuses_an_embedder_at_another_revision_than_the_identity(tmp_path,
+                                                                           corpus_root, store):
+    embedder = _fake(revision="b" * 40)
+    with pytest.raises(stages.CollectionIdentityError, match="model_revision"):
+        stages.run_pipeline(
+            _conn([_row("d1")]), corpus=CORPUS, collection=COLLECTION, doc_types=("A1",),
+            year_min=None, year_max=None, limit=None, work_path=tmp_path / "w.jsonl",
+            spool_dir=tmp_path / "s1", corpus_root=corpus_root, embedder=embedder,
+            sparse=FakeSparse(), options=stages.production_chunking(),
+            tokenizer=FakeTokenizer(), skip=SKIP, store=store, layout=LAYOUT,
+            ledger=MemoryLedger(), identity=_identity(), dim=DIM)
+    assert embedder.calls == [] and not (tmp_path / "w.jsonl").exists()
 
 
 def test_embedding_version_names_chunking_and_sparse_model():
     identity = _identity()
     assert stages.embedding_version(identity) == (
-        "e5-prefixes-v1+chunking-v2+Qdrant/bm25@" + "f" * 7)
+        "e5-prefixes-v1+chunking-v2+min_words=0+Qdrant/bm25@" + "f" * 7)

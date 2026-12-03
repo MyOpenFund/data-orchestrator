@@ -134,14 +134,21 @@ def stage_settings(environ: Mapping[str, str] | None = None) -> StageSettings:
     )
 
 
+#: The label of :func:`production_chunking`: the v2 profile and its one override. It is what
+#: the identity, the spools and ``rag_ingestions.embedding_version`` record as the chunking.
+PRODUCTION_CHUNKING = "v2+min_words=0"
+
+
 def production_chunking() -> ChunkingOptions:
-    """The chunking profile of the company filings: v2 with ``min_chunk_word_count=0``.
+    """The chunking profile of the company filings: v2 with ``min_chunk_word_count=0``,
+    labelled :data:`PRODUCTION_CHUNKING` (the label changes nothing in the cut).
 
     Plain v2 drops every chunk under 15 words, so a short Item ("Item 4. Mine Safety
     Disclosures — Not applicable.") gives no chunk and the coverage gate refuses the whole
     10-K: every real filing would be refused (ruling, Task 19).
     """
-    return dataclasses.replace(ChunkingOptions.v2(), min_chunk_word_count=0)
+    return dataclasses.replace(ChunkingOptions.v2(), min_chunk_word_count=0,
+                               version=PRODUCTION_CHUNKING)
 
 
 # ---------------------------------------------------------------------------
@@ -149,8 +156,7 @@ def production_chunking() -> ChunkingOptions:
 # ---------------------------------------------------------------------------
 #: The key of the Qdrant collection metadata holding its :class:`CollectionIdentity`.
 IDENTITY_METADATA_KEY = "data_orchestrator_identity"
-#: What a dense model without a pinned revision is recorded with.
-UNPINNED = "unpinned"
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
 class CollectionIdentityError(FatalRunError):
@@ -158,12 +164,38 @@ class CollectionIdentityError(FatalRunError):
     sparse parameters as this run: nothing is written."""
 
 
+class UnpinnedModelError(ValueError):
+    """The dense model's revision is not a commit (a branch name, or none): it cannot define a
+    collection. A configuration error: the CLI exits 2 before any work."""
+
+
+def is_commit(revision: Any) -> bool:
+    """Whether ``revision`` is a full git commit sha (40 lowercase hex digits)."""
+    return isinstance(revision, str) and _COMMIT.fullmatch(revision) is not None
+
+
+def _unpinned(model: str, revision: Any) -> UnpinnedModelError:
+    return UnpinnedModelError(
+        f"dense model {model!r}: revision {revision!r} is not a 40-hex commit; a branch name or "
+        "no revision must not define a collection (the engine pins the models of "
+        "rag_engine.embedding.ONNX_MODELS; use one of them)")
+
+
+def embedder_revision(embedder) -> str:
+    """The revision ``embedder`` was loaded at (its ``model_revision``, the one the engine
+    requested), checked to be a commit; :class:`UnpinnedModelError` otherwise."""
+    revision = getattr(embedder, "model_revision", None)
+    if not is_commit(revision):
+        raise _unpinned(getattr(embedder, "model_name", "?"), revision)
+    return revision
+
+
 @dataclass(frozen=True)
 class CollectionIdentity:
     """What the vectors of a collection depend on; the ``expected`` of ``load_spool``."""
 
     model: str
-    model_revision: str
+    model_revision: str | None
     chunking: str
     sparse_parameters: dict | None
 
@@ -192,16 +224,27 @@ class CollectionIdentity:
         return out
 
 
-def dense_model_revision(model_name: str) -> str:
-    """The revision recorded for the dense model: the commit the engine pins for it
-    (``rag_engine.embedding.ONNX_MODELS``, the files its search side loads), else
-    :data:`UNPINNED`."""
+def dense_model_revision(model_name: str) -> str | None:
+    """The revision ``rag_engine.embedding.make_embedder`` requests for ``model_name`` on the
+    torch backend, so the ``model_revision`` of the embedder an embed host loads, known here
+    without loading it: the commit ``ONNX_MODELS`` pins for the model (compared without case)
+    when the entry's files are in the model's own repository, else ``None`` (the Hub default
+    branch: such a model cannot define a collection, :func:`require_pinned`)."""
     from rag_engine.embedding import ONNX_MODELS
 
     for name, known in ONNX_MODELS.items():
         if name.lower() == model_name.lower():
-            return known.revision
-    return UNPINNED
+            if known.hf is None or known.hf.lower() == model_name.lower():
+                return known.revision
+            return None
+    return None
+
+
+def require_pinned(identity: CollectionIdentity) -> CollectionIdentity:
+    """``identity`` when its dense revision is a commit; :class:`UnpinnedModelError` else."""
+    if not is_commit(identity.model_revision):
+        raise _unpinned(identity.model, identity.model_revision)
+    return identity
 
 
 def sparse_parameters(settings: Settings) -> dict:
@@ -219,7 +262,9 @@ def sparse_parameters(settings: Settings) -> dict:
 
 
 def settings_identity(settings: Settings, options: ChunkingOptions | None = None) -> CollectionIdentity:
-    """The identity a run with ``settings`` (and the production chunking) writes."""
+    """The identity a run with ``settings`` (and the production chunking) writes: the dense
+    revision is :func:`dense_model_revision` (``None`` for a model the engine does not pin;
+    :func:`require_pinned` refuses it where an identity would be recorded)."""
     options = options or production_chunking()
     return CollectionIdentity(model=settings.model_name,
                               model_revision=dense_model_revision(settings.model_name),
@@ -269,7 +314,12 @@ def recorded_identity(store, collection: str) -> CollectionIdentity | None:
 
 
 def record_identity(store, collection: str, identity: CollectionIdentity) -> None:
-    """Record ``identity`` in the metadata of ``collection`` (other keys are kept)."""
+    """Record ``identity`` in the metadata of ``collection`` (other keys are kept).
+    :class:`CollectionIdentityError` when its dense revision is not a commit."""
+    try:
+        require_pinned(identity)
+    except UnpinnedModelError as exc:
+        raise CollectionIdentityError(f"collection {collection!r}: not recorded: {exc}") from exc
     store.client.update_collection(collection, metadata={IDENTITY_METADATA_KEY: identity.as_dict()})
 
 
@@ -598,8 +648,9 @@ def embed_work(
     ``corpus_root``), ``title=item.title``, the item's payload, ``options`` (the production
     profile: :func:`production_chunking`), the coverage settings, and the exhibit types
     ``skip`` left out (``routing.is_skipped_section``, exhibit sections only); then
-    ``write_spool`` to :func:`spool_path` with the model, its revision, ``options.version`` and
-    ``sparse.parameters``. ``layout`` is the spool's target layout (default the hybrid
+    ``write_spool`` to :func:`spool_path` with the model, the revision it was loaded at
+    (:func:`embedder_revision`: a commit, else :class:`UnpinnedModelError` before any
+    filing), ``options.version`` and ``sparse.parameters``. ``layout`` is the spool's target layout (default the hybrid
     ``CollectionLayout()``). Per filing:
 
     - a spool that reads cleanly with the same identity (doc_id, model, revision, chunking,
@@ -610,6 +661,7 @@ def embed_work(
     - any other error (a missing file, a sidecar that does not tile the Markdown, a path the
       contract refuses) counts in ``docs_failed``, named in ``errors``; the run goes on.
     """
+    revision = embedder_revision(embedder)   # before any work: UnpinnedModelError
     layout = layout or CollectionLayout()
     corpus_root = Path(corpus_root)
     spool_dir = Path(spool_dir)
@@ -617,7 +669,7 @@ def embed_work(
     stats = StageStats()
     identity = {
         "model": embedder.model_name,
-        "model_revision": dense_model_revision(embedder.model_name),
+        "model_revision": revision,
         "chunking": options.version,
         "sparse_parameters": None if sparse is None else sparse.parameters,
     }
@@ -867,6 +919,11 @@ def run_pipeline(conn, *, corpus: str, collection: str, doc_types: Sequence[str]
     their statistics); ``refused`` receives plan's ``(doc_id, reason)`` refusals, as they are
     met (before ``on_stage("plan", ...)``).
     """
+    require_pinned(identity)
+    if embedder_revision(embedder) != identity.model_revision:
+        raise CollectionIdentityError(
+            f"the embedder is loaded at another revision than this run's identity (model_revision: "
+            f"{embedder_revision(embedder)!r} != {identity.model_revision!r}): nothing embedded")
     check_identity(store, collection, identity)
     refused = [] if refused is None else refused
     work = plan_work(conn, corpus=corpus, collection=collection, doc_types=doc_types,

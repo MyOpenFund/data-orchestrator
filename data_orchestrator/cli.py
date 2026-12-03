@@ -1691,6 +1691,9 @@ def _run_embed(args, route) -> int:
         _print_stage_summary("embed", stats, time.time() - t0)
         rep = _stage_report("embed", stats, started_at, corpus=args.corpus,
                             ratio=args.degraded_ratio)
+    except stages.UnpinnedModelError as exc:   # configuration: before any filing, no report
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:  # noqa: BLE001 — fatal: best-effort report, honest exit code
         rep = _stage_fatal_report("embed", started_at, exc, corpus=args.corpus, stats=stats)
         print(f"error: fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -1772,6 +1775,11 @@ def _run_pipeline(args, route, collection: str) -> int:
     settings = args.engine_settings
     knobs = args.stage_settings
     identity = stages.settings_identity(settings)
+    try:   # a model the engine does not pin must not define the collection: before any work
+        stages.require_pinned(identity)
+    except stages.UnpinnedModelError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     keep = args.keep_spool or knobs.keep_spool
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     work_path = (Path(args.out).expanduser() if args.out

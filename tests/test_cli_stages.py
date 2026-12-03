@@ -47,7 +47,9 @@ def env(monkeypatch, tmp_path):
 
     def tools(settings):
         built.append(settings)
-        return FakeEmbedder(SPEC), FakeSparse(), FakeTokenizer()
+        embedder = FakeEmbedder(SPEC)
+        embedder.model_revision = e.revision   # what make_embedder requests for MODEL
+        return embedder, FakeSparse(), FakeTokenizer()
 
     monkeypatch.setattr(cli, "_embed_tools", tools)
     # The load host records its own settings' sparse parameters: the fake encoder's.
@@ -57,6 +59,7 @@ def env(monkeypatch, tmp_path):
         pass
 
     e = Env()
+    e.revision = stages.dense_model_revision(MODEL)
     e.root, e.conn, e.reports, e.store, e.tmp, e.built = root, conn, reports, store, tmp_path, built
     e.work = tmp_path / "work.jsonl"
     e.spool = tmp_path / "spool"
@@ -211,6 +214,30 @@ def test_embed_reports_coverage_refusals_apart_and_by_name(env, monkeypatch, cap
     assert "coverage" in err and "d1" in err
 
 
+@pytest.mark.parametrize("revision", [None, "main"])
+def test_embed_refuses_a_dense_model_without_a_pinned_commit(env, capsys, revision):
+    """A branch name or no revision must not define a collection: exit 2 before any filing,
+    no spool, no report."""
+    _plan(env)
+    env.revision = revision
+    rc = cli.main(["embed", "--work", str(env.work), "--spool", str(env.spool)])
+    err = capsys.readouterr().err
+    assert rc == 2 and "40-hex commit" in err and repr(revision) in err
+    assert not env.spool.exists() or not any(env.spool.iterdir())
+    assert not (env.tmp / "state" / "runs.jsonl").exists()
+
+
+def test_the_pipeline_refuses_a_dense_model_the_engine_does_not_pin(env, monkeypatch, capsys):
+    import data_orchestrator.vault as vault_mod
+
+    monkeypatch.setenv("DATA_ORCHESTRATOR_EMBEDDING_MODEL", "some/other-model")
+    monkeypatch.setattr(vault_mod, "connect", lambda: pytest.fail("connected"))
+    rc = cli.main(["vault", "--corpus", "company", "--pipeline"])
+    err = capsys.readouterr().err
+    assert rc == 2 and "some/other-model" in err and "40-hex commit" in err
+    assert env.built == []
+
+
 def test_embed_refuses_a_work_list_of_another_corpus(env, capsys):
     _plan(env)
     rc = cli.main(["embed", "--work", str(env.work), "--spool", str(env.spool),
@@ -286,7 +313,7 @@ def test_a_collection_of_other_settings_is_a_fatal_load(env, capsys):
     _embed(env)
     env.store.ensure_collection("company-e5b-v2", 8, layout=CollectionLayout())
     stages.record_identity(env.store, "company-e5b-v2", stages.CollectionIdentity(
-        model=MODEL, model_revision="x", chunking="v2", sparse_parameters=None))
+        model=MODEL, model_revision="b" * 40, chunking="v2", sparse_parameters=None))
     rc = cli.main(["load", "--work", str(env.work), "--spool", str(env.spool)])
     err = capsys.readouterr().err
     assert rc == 3 and "identity" in err                 # every spool refused, named
