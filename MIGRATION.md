@@ -425,7 +425,10 @@ Exit codes, the run report (`runs` table or `runs.jsonl`) and the
 ## Reserved payload keys
 
 The engine writes `doc_id`, `filename`, `chunk_number`, `ingestion_date`,
-`text` and `page` itself and refuses metadata that sets one of them. So that
+`text` and `page` itself (and, since rag-engine 0.3.0, `context`, `section`
+and `section_kind`: see ["rag-engine 0.3.0 and the company route
+v2"](#rag-engine-030-and-the-company-route-v2-2026-12)) and refuses metadata
+that sets one of them. So that
 one stray key cannot fail a document:
 
 - the **vault source** leaves such a key of `documents.extra` out of the
@@ -492,8 +495,10 @@ ingested again with the same chunking overwrites its points in place.
 ## rag-engine 0.3.0 and the company route v2 (2026-12)
 
 The pin moves to rag-engine 0.3.0 (the company filings work: hybrid collection
-layout, sparse BM25, section points, spool). Three things change for an
-existing installation:
+layout, sparse BM25, section points, spool). For now the pin is the head of
+rag-engine PR #16 (branch `feat/company-filings-ingestion`), not yet merged,
+as `pyproject.toml` says; it moves to the merge commit once that PR is
+merged. Four things change for an existing installation:
 
 1. **The distribution is renamed** `rag-engine` → `myopenfund-rag-engine`
    (same import package, `rag_engine`). Installing the new pin over an
@@ -508,13 +513,16 @@ existing installation:
    then install as usual and run `python tools/check_engine_pin.py`. The
    central-bank path keeps the same call into the engine and the v1
    chunking, byte-identical by the engine's goldens and
-   `tests/test_engine_parity.py`, with the one exception rag-engine's
-   CHANGELOG declares: a `.md` / `.txt` whose YAML header follows a BOM or
-   ends its lines in CRLF is cut differently on re-ingestion.
+   `tests/test_engine_parity.py`, with two exceptions: the one rag-engine's
+   CHANGELOG declares (a `.md` / `.txt` whose YAML header follows a BOM or
+   ends its lines in CRLF is cut differently on re-ingestion), and the
+   reserved keys of point 4.
 2. **`--corpus company` routes to `company-e5b-v2`**, a hybrid collection
    (see the README, "Collections & embedding model"). `company-e5b-v1` is no
    longer the default; `vault --corpus company` exits 2 before any work (the
-   plan / embed / load stages write v2), its `--count-only` still counts. A
+   plan / embed / load stages write v2), its `--count-only` still counts.
+   `vault --corpus company --collection company-e5b-v1` is refused too: the
+   legacy v1 collection is frozen, no run extends it any more. A
    `company-e5b-v2` that already exists as one unnamed vector is refused before
    any write. `central-bank-e5b-v1` is unchanged.
 3. **Three more `extra` keys are dropped from payloads by default**:
@@ -523,3 +531,23 @@ existing installation:
    central-bank row carries them. A `.env` that sets that variable explicitly
    keeps its own list: add the three keys there. `sync-metadata
    --include-links` now also removes them from points that carry them.
+4. **Three more keys are reserved by the engine**: `context`, `section` and
+   `section_kind` (`rag_engine.schema.RESERVED_KEYS`; the engine writes them
+   on section points). A central-bank row whose `extra` carries one of them
+   used to have it copied into its payload; it is now left out of the payload
+   and counted, like any reserved key (the run summary warns,
+   `totals.payload_keys_dropped`; see "Reserved payload keys" above). The
+   outcome and the exit code do not change.
+
+Before deploying the bump, check on the vault that no central-bank row
+carries a key of points 3 or 4 (expect `0`):
+
+```sql
+SELECT count(*) FROM documents
+WHERE corpus = 'central-bank'
+  AND extra ?| array['context','section','section_kind',
+                     'sources','sections_path','markdown_path'];
+```
+
+A non-zero count means those rows' points would lose the key on
+re-ingestion: decide before deploying whether that is wanted.

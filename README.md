@@ -740,7 +740,9 @@ on real data. The key is `chunk_number`, not `chunk_index`.
 ### Reserved payload keys
 
 The engine writes `doc_id`, `filename`, `chunk_number`, `ingestion_date`,
-`text` and `page` itself, derives `date_start` and `date_end`, and
+`text`, `page`, `context`, `section` and `section_kind` itself (the last
+three since rag-engine 0.3.0, on section points), derives `date_start` and
+`date_end`, and
 **refuses** metadata that sets one of them (a `doc_id` equal to the
 document's is accepted). Policy of this repo, applied where metadata it does
 not own enters:

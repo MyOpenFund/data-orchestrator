@@ -180,8 +180,9 @@ def split_reserved_keys(metadata: Mapping, doc_id: str | None = None) -> tuple[d
     names of the keys left out.
 
     The engine refuses metadata that sets ``filename``, ``chunk_number``,
-    ``ingestion_date``, ``text`` or ``page``, or a ``doc_id`` other than the
-    document's (``rag_engine.schema.RESERVED_KEYS``), and metadata that sets
+    ``ingestion_date``, ``text``, ``page``, ``context``, ``section`` or
+    ``section_kind`` (the last three since rag-engine 0.3.0), or a ``doc_id``
+    other than the document's (``rag_engine.schema.RESERVED_KEYS``), and metadata that sets
     ``date_start`` or ``date_end``, the interval it derives from ``date`` and
     ``date_precision`` (``rag_engine.schema.DERIVED_KEYS``). A source that
     copies free-form metadata it does not own (the vault's ``extra``, another

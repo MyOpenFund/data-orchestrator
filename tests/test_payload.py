@@ -226,6 +226,24 @@ def test_a_null_key_of_extra_is_left_out_and_not_counted():
     assert payload == {"series": "S", "doc_id": "a"} and dropped == ()
 
 
+@pytest.mark.parametrize("key", ["context", "section", "section_kind"])
+def test_a_key_the_engine_reserves_since_0_3_0_is_dropped_and_counted(monkeypatch, key):
+    """rag-engine 0.3.0 writes ``context``, ``section`` and ``section_kind``
+    itself (``RESERVED_KEYS``): a central-bank row whose ``extra`` carries one
+    no longer has it in its payload, where the former pin copied it; the key
+    is reported so the run counts it and warns (MIGRATION.md)."""
+    monkeypatch.delenv(ENV, raising=False)
+    row = {"doc_id": "a", "corpus": "central-bank", "source_code": "us",
+           "extra": {key: "Monetary policy", "series": "S"}}
+    payload, dropped = pl.row_to_payload(row)
+    assert payload == {"series": "S", "doc_id": "a", "corpus": "central-bank",
+                       "source_code": "us"}
+    assert dropped == (key,)
+    _, from_manifest = pl.manifest_row_to_payload(
+        {"doc_id": "a", "source_code": "us", key: "Monetary policy"}, "central-bank")
+    assert from_manifest == (key,)
+
+
 # ---------------------------------------------------------------------------
 # The contract's columns in the payload
 # ---------------------------------------------------------------------------
