@@ -126,9 +126,9 @@ def test_the_engine_is_a_dependency_pinned_by_commit():
     import re
 
     deps = _load_pyproject()["project"]["dependencies"]
-    (engine,) = [d for d in deps if d.startswith("rag-engine")]
+    (engine,) = [d for d in deps if d.startswith("myopenfund-rag-engine")]
     assert re.fullmatch(
-        r"rag-engine\[ingest,torch\] @ "
+        r"myopenfund-rag-engine\[ingest,torch\] @ "
         r"git\+https://github\.com/MyOpenFund/rag-engine@[0-9a-f]{40}", engine)
     extras = _load_pyproject()["project"]["optional-dependencies"]
     assert set(extras) == {"dev"}  # the company disk source and its extra are gone

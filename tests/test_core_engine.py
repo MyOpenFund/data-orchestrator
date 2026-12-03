@@ -121,7 +121,7 @@ def test_the_ocr_mode_and_languages_reach_the_engine_as_given(tmp_path, monkeypa
 
     seen = []
 
-    def chunk_file(path, *, ocr, ocr_languages, options):
+    def chunk_file(path, *, ocr, ocr_languages, options, tokenizer=None):
         seen.append((Path(path).name, ocr, ocr_languages))
         return [Chunk(text="hello world " * 10, page=None)]
 
@@ -138,7 +138,7 @@ def test_ocr_languages_come_from_the_environment_by_default(tmp_path, monkeypatc
 
     seen = []
 
-    def chunk_file(path, *, ocr, ocr_languages, options):
+    def chunk_file(path, *, ocr, ocr_languages, options, tokenizer=None):
         seen.append(ocr_languages)
         return []
 

@@ -13,7 +13,7 @@ OTHER = "b" * 40
 
 def _pyproject(sha=SHA):
     return ('[project]\nname = "x"\ndependencies = [\n    "psycopg2-binary>=2.9",\n'
-            f'    "rag-engine[ingest,torch] @ git+https://github.com/MyOpenFund/rag-engine@{sha}",\n]\n')
+            f'    "myopenfund-rag-engine[ingest,torch] @ git+https://github.com/MyOpenFund/rag-engine@{sha}",\n]\n')
 
 
 class _Dist:
@@ -39,9 +39,9 @@ def test_pinned_commit_reads_the_sha_of_the_dependency_line():
 
 
 @pytest.mark.parametrize("text", [
-    '[project]\ndependencies = ["rag-engine[ingest,torch]>=0.1"]\n',                        # not pinned
-    '[project]\ndependencies = ["rag-engine @ git+https://github.com/MyOpenFund/rag-engine@main"]\n',  # a branch
-    '[project]\ndependencies = ["rag-engine @ git+https://github.com/MyOpenFund/rag-engine@abc1234"]\n',  # short
+    '[project]\ndependencies = ["myopenfund-rag-engine[ingest,torch]>=0.1"]\n',                        # not pinned
+    '[project]\ndependencies = ["myopenfund-rag-engine @ git+https://github.com/MyOpenFund/rag-engine@main"]\n',  # a branch
+    '[project]\ndependencies = ["myopenfund-rag-engine @ git+https://github.com/MyOpenFund/rag-engine@abc1234"]\n',  # short
 ])
 def test_a_dependency_that_is_not_pinned_by_a_full_sha_is_an_error(text):
     with pytest.raises(ValueError, match="not pinned"):
@@ -104,4 +104,14 @@ def test_check_reads_the_contract_pin_with_its_subdirectory(capsys):
 
 
 def test_check_all_checks_every_pinned_distribution():
-    assert pin.DISTRIBUTIONS == ("rag-engine", "vault-contract")
+    assert pin.DISTRIBUTIONS == ("myopenfund-rag-engine", "vault-contract")
+
+
+def test_the_engine_distribution_is_named_as_rag_engine_publishes_it():
+    """rag-engine 0.3.0 is published as ``myopenfund-rag-engine`` (its
+    ``[project] name``): the check reads that distribution's metadata, and a
+    dependency line under the former name ``rag-engine`` is not its pin."""
+    assert pin.DISTRIBUTION == "myopenfund-rag-engine"
+    old = _pyproject().replace("myopenfund-rag-engine[", "rag-engine[")
+    with pytest.raises(ValueError, match="not pinned"):
+        pin.pinned_commit(old)

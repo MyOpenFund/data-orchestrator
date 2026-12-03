@@ -32,7 +32,7 @@ jobs:
       - name: The engine and the contract installed are the pinned commits
         run: python tools/check_engine_pin.py
       - name: Versions of the libraries that decide text and vectors
-        run: pip freeze | grep -i -E "^(chunknorris|pymupdf|sentence-transformers|torch|transformers|rag-engine|qdrant-client)\b"
+        run: pip freeze | grep -i -E "^(chunknorris|pymupdf|sentence-transformers|torch|transformers|myopenfund-rag-engine|qdrant-client)\b"
       # The documents contract (vault-contract) is pinned by commit in pyproject.toml.
       # tests/test_contract.py checks that this ref is that commit, that the package
       # installed is this checkout's contract/ directory file for file, and that the

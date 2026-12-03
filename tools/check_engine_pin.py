@@ -2,7 +2,8 @@
 
     python tools/check_engine_pin.py
 
-Two dependencies are pinned by commit: rag-engine (the engine) and
+Two dependencies are pinned by commit: rag-engine (the engine, distribution
+``myopenfund-rag-engine`` since 0.3.0; ``rag-engine`` before) and
 vault-contract (the vault's ``documents`` contract, directory ``contract/`` of
 the vault repository). Exit 0 when each installed one is its pinned commit, 1
 otherwise. Run by CI after the install step. The installed commit is the one
@@ -22,7 +23,7 @@ from importlib import metadata
 from pathlib import Path
 
 PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
-DISTRIBUTION = "rag-engine"
+DISTRIBUTION = "myopenfund-rag-engine"
 CONTRACT_DISTRIBUTION = "vault-contract"
 #: The distributions pinned by commit, in the order they are checked.
 DISTRIBUTIONS = (DISTRIBUTION, CONTRACT_DISTRIBUTION)

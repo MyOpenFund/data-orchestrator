@@ -434,7 +434,7 @@ def capture() -> dict:
             "chunknorris": version("chunknorris"),
             "pymupdf": version("pymupdf"),
             "qdrant_client": version("qdrant-client"),
-            "rag_engine_fake_embedder": version("rag-engine"),
+            "rag_engine_fake_embedder": version("myopenfund-rag-engine"),
         },
         "corpus": CORPUS,
         "collection": COLLECTION,
