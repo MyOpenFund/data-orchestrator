@@ -981,6 +981,36 @@ def test_pipeline_equals_three_stages(tmp_path, corpus_root):
     assert _vectors(points_a) == _vectors(points_b)
 
 
+def test_the_pipeline_reopens_the_vault_session_between_embed_and_load(tmp_path, corpus_root,
+                                                                       store):
+    """Hours of embedding may outlive the vault session: ``reconnect`` is called once, after
+    embed and before load, and load uses the ledger and the lock guard it returns."""
+    _filing(corpus_root, "d1", PARTS)
+    events = []
+    stale, fresh = MemoryLedger(), MemoryLedger()
+
+    def stale_guard():
+        raise FatalRunError("the old session is gone")
+
+    def reconnect():
+        events.append("reconnect")
+        return fresh, lambda: events.append("guard")
+
+    def on_stage(name, value):
+        events.append(name)
+
+    result = stages.run_pipeline(
+        _conn([_row("d1")]), corpus=CORPUS, collection=COLLECTION, doc_types=("A1",),
+        year_min=None, year_max=None, limit=None, work_path=tmp_path / "w.jsonl",
+        spool_dir=tmp_path / "s", corpus_root=corpus_root, embedder=_fake(),
+        sparse=FakeSparse(), options=stages.production_chunking(), tokenizer=FakeTokenizer(),
+        skip=SKIP, store=store, layout=LAYOUT, ledger=stale, identity=_identity(), dim=DIM,
+        guard=stale_guard, reconnect=reconnect, on_stage=on_stage)
+    assert result.load.docs_done == 1
+    assert events == ["plan", "reconnect", "embed", "guard", "load"]
+    assert stale.marks == [] and [m[0] for m in fresh.marks] == ["d1"]
+
+
 def test_pipeline_refuses_settings_that_differ_from_the_collection_before_embedding(
         tmp_path, corpus_root, store):
     _filing(corpus_root, "d1", PARTS)

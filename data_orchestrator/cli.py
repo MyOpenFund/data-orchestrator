@@ -1790,8 +1790,9 @@ def _run_load(args, route, collection: str) -> int:
 
 
 def _run_pipeline(args, route, collection: str) -> int:
-    """vault --corpus company --pipeline: plan, embed and load on this host, one vault
-    session (the shared collection lock held throughout), one report per stage."""
+    """vault --corpus company --pipeline: plan, embed and load on this host, one report per
+    stage. The shared collection lock is held on a vault session for plan and embed, then on
+    a new one for load (``stages.run_pipeline``'s ``reconnect``)."""
     from . import stages
     from . import vault as vault_mod
     from .routing import corpus_root
@@ -1811,7 +1812,7 @@ def _run_pipeline(args, route, collection: str) -> int:
                  else state_dir() / "work" / f"{collection}-{stamp}.jsonl")
     spool_dir = (Path(args.spool).expanduser() if args.spool
                  else state_dir() / "spool" / collection)
-    conn = None
+    session = {"conn": None}
     embedder = None
     reports: list = []
     stage_started = {"plan": started_at}
@@ -1833,14 +1834,30 @@ def _run_pipeline(args, route, collection: str) -> int:
                                 collection=collection if name == "load" else None,
                                 avg_len=identity.sparse_parameters["avg_len"])
         reports.append(rep)
-        _write_vault_report(vault_mod, conn, rep)
+        _write_vault_report(vault_mod, session["conn"], rep)
         if nxt:
             stage_started[nxt] = datetime.now(timezone.utc).isoformat()
             current["stage"] = nxt
 
     refused_holder = {"refused": []}
+
+    def reconnect():
+        """A new vault session for load: the first may not outlive hours of embedding (a Mac
+        asleep, the tailnet down). The shared lock is taken again on it."""
+        old = session["conn"]
+        session["conn"] = None
+        try:
+            old.close()
+        except Exception:  # noqa: BLE001 — the old session may already be gone
+            pass
+        conn = session["conn"] = vault_mod.connect()
+        vault_mod.lock_collection(conn, collection, exclusive=False, holder="vault pipeline")
+        vault_mod.require_contract_schema(conn)
+        return (_load_ledger(vault_mod, conn, args, collection, identity),
+                _lock_guard(vault_mod, conn, collection, "vault pipeline"))
+
     try:
-        conn = vault_mod.connect()
+        conn = session["conn"] = vault_mod.connect()
         vault_mod.lock_collection(conn, collection, exclusive=False, holder="vault pipeline")
         vault_mod.require_contract_schema(conn)
         ledger = _load_ledger(vault_mod, conn, args, collection, identity)
@@ -1861,7 +1878,7 @@ def _run_pipeline(args, route, collection: str) -> int:
             dim=settings.model_dim, max_missing_lines=knobs.max_missing_lines,
             check_digit_lines=knobs.check_digit_lines, keep_spool=keep,
             guard=_lock_guard(vault_mod, conn, collection, "vault pipeline"),
-            refused=refused_holder["refused"], on_stage=on_stage,
+            refused=refused_holder["refused"], reconnect=reconnect, on_stage=on_stage,
             on_progress=_stage_progress("pipeline", args.progress_every))
         return max(rep["exit_code"] for rep in reports)
     except Exception as exc:  # noqa: BLE001 — fatal: best-effort report, honest exit code
@@ -1870,15 +1887,15 @@ def _run_pipeline(args, route, collection: str) -> int:
                                   corpus=args.corpus,
                                   stats=stages.interrupted_stage_stats(exc),
                                   collection=collection)
-        if conn is not None:
-            _insert_fatal_report(vault_mod, conn, rep)
+        if session["conn"] is not None:
+            _insert_fatal_report(vault_mod, session["conn"], rep)
         print(f"error: fatal ({stage}): {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
     finally:
         if embedder is not None:
             embedder.release()
-        if conn is not None:
-            conn.close()
+        if session["conn"] is not None:
+            session["conn"].close()
 
 
 if __name__ == "__main__":

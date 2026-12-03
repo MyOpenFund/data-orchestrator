@@ -1013,6 +1013,7 @@ def run_pipeline(conn, *, corpus: str, collection: str, doc_types: Sequence[str]
                  keep_spool: bool = DEFAULT_KEEP_SPOOL, batch_size: int | None = None,
                  guard: Callable[[], None] | None = None, ingestion_date: str | None = None,
                  refused: list | None = None,
+                 reconnect: Callable[[], tuple[Any, Callable[[], None] | None]] | None = None,
                  on_stage: Callable[[str, Any], None] | None = None,
                  on_progress=None) -> PipelineResult:
     """:func:`plan_work`, :func:`write_work` to ``work_path``, :func:`embed_work` and
@@ -1025,6 +1026,11 @@ def run_pipeline(conn, *, corpus: str, collection: str, doc_types: Sequence[str]
     is called after each stage (``"plan"`` with the work list, ``"embed"`` and ``"load"`` with
     their statistics); ``refused`` receives plan's ``(doc_id, reason)`` refusals, as they are
     met (before ``on_stage("plan", ...)``).
+
+    ``reconnect()``, when given, is called once embed is done, before ``on_stage("embed")``
+    and before load: it returns ``(ledger, guard)`` on a fresh vault session (the one ``conn``
+    belongs to may not outlive hours of embedding), which load then uses instead of
+    ``ledger`` and ``guard``.
     """
     require_pinned(identity)
     if embedder_revision(embedder) != identity.model_revision:
@@ -1043,6 +1049,8 @@ def run_pipeline(conn, *, corpus: str, collection: str, doc_types: Sequence[str]
                              tokenizer=tokenizer, skip=skip, max_missing_lines=max_missing_lines,
                              check_digit_lines=check_digit_lines, layout=layout,
                              ingestion_date=ingestion_date, on_progress=on_progress)
+    if reconnect is not None:
+        ledger, guard = reconnect()
     if on_stage:
         on_stage("embed", embed_stats)
     load_stats = load_work(read_work(work_path), spool_dir=spool_dir, store=store,

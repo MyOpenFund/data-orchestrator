@@ -403,6 +403,26 @@ def test_the_pipeline_chains_the_three_stages(env, capsys):
     assert len(env.built) == 1
 
 
+def test_the_pipeline_opens_a_new_vault_session_before_load(env, monkeypatch, capsys):
+    import data_orchestrator.vault as vault_mod
+
+    sessions = []
+
+    def connect():
+        env.conn.closed = False
+        sessions.append(env.conn)
+        return env.conn
+
+    monkeypatch.setattr(vault_mod, "connect", connect)
+    rc = cli.main(["vault", "--corpus", "company", "--pipeline"])
+    assert rc == 0, capsys.readouterr().err
+    assert len(sessions) == 2                       # plan + embed, then load
+    locks = [sql for sql, _ in env.conn.executed if "pg_try_advisory_lock_shared" in sql]
+    assert len(locks) == 2                          # the lock taken again on the new session
+    assert [r["command"] for r in env.reports] == ["plan", "embed", "load"]
+    assert [m[0] for m in env.conn.ingestions] == ["d1", "d2"]
+
+
 def test_the_pipeline_takes_out_and_spool(env):
     assert cli.main(["vault", "--corpus", "company", "--pipeline", "--out", str(env.work),
                      "--spool", str(env.spool), "--keep-spool"]) == 0
