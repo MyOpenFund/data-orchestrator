@@ -662,7 +662,8 @@ layout before anything is written: a hybrid collection then gets the company
 payload indexes (`rag_engine.store.COMPANY_INDEXES`: `doc_id`,
 `entity_value`, `doc_type`, `sec_form`, `section`, `section_kind`,
 `language`, `date`, `date_start`, `date_end`, `accepted_at`, `year`), and
-`sync-metadata` reads and creates that list on it. A `company-e5b-v2` that
+`sync-metadata` reads and creates that list on any collection of named
+vectors (the list follows the collection, not `--corpus`). A `company-e5b-v2` that
 exists as one unnamed vector is refused (`CollectionMismatchError ...: use
 another --collection`), as is the single-vector path into a hybrid
 collection. The exhibit sections of a filing named by
@@ -870,10 +871,14 @@ seven of schema v1, the two date ones), then corrects the points: the
 order of the rag-engine README, which states that creating the two indexes
 before the points have their interval is safe (in `auto` mode a search keeps
 the legacy condition on `date` as a second way in, so a half-upgraded
-collection loses no document). On a collection whose route has a hybrid
-layout (`--corpus company`) the list is the company one instead
+collection loses no document). The collection's own vectors decide the
+list, not `--corpus`: on a hybrid collection (named vectors, as
+`company-e5b-v2`) it is the company one instead
 (`rag_engine.store.COMPANY_INDEXES`, see
-[Collections](#collections--embedding-model)). `--create-indexes` does only that step and
+[Collections](#collections--embedding-model)); on a single-vector one (as
+the legacy `company-e5b-v1`, under `--corpus company` too) the default one.
+A collection that does not exist yet takes its route's list.
+`--create-indexes` does only that step and
 exits, for an operator who wants it separate, or for a collection in Qdrant's
 strict mode without an index on `doc_id` (there the reads themselves are
 refused). A dry run never creates anything; it says which indexes are

@@ -979,12 +979,13 @@ def _sync_metadata(args) -> int:
     store = build_store(settings)
     _print_qdrant_target(getattr(store, "host", None), getattr(store, "port", None))
 
-    # The route's layout decides the indexes (core.payload_indexes): None
-    # keeps the engine's default list and the call as it always was.
+    # The collection's own vectors decide the indexes (sm.collection_indexes;
+    # the route's layout only for a collection not created yet): None keeps
+    # the engine's default list and the call as it always was.
     layout = _route_layout(args.corpus)
-    indexes = None if layout is None else payload_indexes(layout)
     if args.create_indexes:
         try:
+            indexes = sm.collection_indexes(store, collection, layout)
             created = (store.ensure_payload_indexes(collection) if indexes is None
                        else store.ensure_payload_indexes(collection, indexes))
         except Exception as exc:  # noqa: BLE001 — a clean fatal line, never a traceback
@@ -1014,7 +1015,9 @@ def _sync_metadata(args) -> int:
         # against it would read them as removed.
         vault_mod.require_contract_schema(conn)
         schema = sm.payload_schema(store, collection)
-        missing = [f for f, _kind in payload_indexes(layout) if f not in schema]
+        indexes = sm.collection_indexes(store, collection, layout)
+        missing = [f for f, _kind in (payload_indexes(None) if indexes is None else indexes)
+                   if f not in schema]
         if missing:
             print(f"  payload indexes missing: {', '.join(missing)} ("
                   + ("created before any correction" if args.write
