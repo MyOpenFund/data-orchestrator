@@ -244,6 +244,19 @@ def test_embed_writes_every_coverage_refusal_beside_the_spools(env, monkeypatch,
     assert str(path) in err
 
 
+def test_embed_names_a_refusal_it_could_not_write(env, monkeypatch, capsys):
+    _plan(env)
+    monkeypatch.setattr(stages, "production_chunking",
+                        lambda: __import__("rag_engine.chunking", fromlist=["x"]).ChunkingOptions.v2())
+    (env.spool / stages.COVERAGE_REFUSALS_FILE).mkdir(parents=True)
+    rc = cli.main(["embed", "--work", str(env.work), "--spool", str(env.spool)])
+    err = capsys.readouterr().err
+    (rep,) = _runs_jsonl(env)
+    assert rc == 3 and rep["outcome"] == "degraded"           # as without the write failure
+    assert rep["totals"]["docs_refused_coverage"] == 2 and rep["totals"]["docs_failed"] == 0
+    assert "could not be written" in err and "d1" in err
+
+
 def test_a_fatal_embed_reports_the_statistics_so_far(env, monkeypatch, capsys):
     _plan(env)
 

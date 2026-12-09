@@ -540,6 +540,9 @@ class StageStats:
     #: embed: the file every refusal of this run was written to, whole
     #: (:data:`COVERAGE_REFUSALS_FILE`); ``None`` without a refusal.
     refused_coverage_file: str | None = None
+    #: embed: ``(doc_id, error)`` of a refusal that could not be written to that file
+    #: (reported, never a failure: the refusal is counted all the same).
+    refusals_not_written: list = field(default_factory=list)
     by_source: dict = field(default_factory=dict)
     #: embed: ``{BM25 terms of a chunk: chunks}`` over the spools written or kept
     #: (:func:`bm25_term_count`), the measure ``RAG_ENGINE_SPARSE_AVG_LEN`` is set from.
@@ -708,17 +711,22 @@ def read_sections(path: Path) -> list[Section]:
         raise ValueError(f"sidecar {path}: a section lacks name, kind, start or end ({exc})") from exc
 
 
+class MarkdownChangedError(ValueError):
+    """The Markdown read does not hash to the work item's ``sha256``."""
+
+
 def _read_markdown(path: Path, sha256: str | None = None) -> str:
     """The Markdown at ``path``, decoded as is (the offsets of the sidecar count the file's own
     newlines). Given a ``sha256`` (the work item's), the bytes read must hash to it, else
-    ``ValueError``: a copy converted again after plan, or a stale one, would give points whose
-    payload ``sha256`` is not the hash of their text."""
+    :class:`MarkdownChangedError` (a ``ValueError``): a copy converted again after plan, or a
+    stale one, would give points whose payload ``sha256`` is not the hash of their text."""
     data = path.read_bytes()
     if sha256 is not None:
         found = hashlib.sha256(data).hexdigest()
         if found != str(sha256).lower():
-            raise ValueError(f"{path}: the Markdown's sha256 is {found}, the work item names "
-                             f"{sha256} (converted again since plan? plan again)")
+            raise MarkdownChangedError(
+                f"{path}: the Markdown's sha256 is {found}, the work item names {sha256} "
+                "(converted again since plan? plan again)")
     return data.decode("utf-8")
 
 
@@ -795,10 +803,11 @@ def embed_work(
     - an unreadable or stale spool is written again (``spools_rewritten``);
     - a ``CoverageError`` counts in ``docs_refused_coverage`` (named in ``refused_coverage``),
       writes no spool and removes a stale one; it is written whole (doc_id, section, every
-      lost line) to :data:`COVERAGE_REFUSALS_FILE` in ``spool_dir`` (``refused_coverage_file``);
+      lost line) to :data:`COVERAGE_REFUSALS_FILE` in ``spool_dir`` (``refused_coverage_file``;
+      a write that fails is named in ``refusals_not_written`` and the run goes on);
     - any other error (a missing file, a sidecar that does not tile the Markdown, a path the
-      contract refuses, a Markdown whose bytes do not hash to the item's ``sha256``) counts in
-      ``docs_failed``, named in ``errors``; the run goes on.
+      contract refuses, a Markdown whose bytes do not hash to the item's ``sha256``: its stale
+      spool is then removed) counts in ``docs_failed``, named in ``errors``; the run goes on.
 
     An exception that ends the run carries the statistics so far
     (:func:`interrupted_stage_stats`).
@@ -864,12 +873,18 @@ def embed_work(
                 stats.docs_refused_coverage += 1
                 stats.refused_coverage.append((item.doc_id, str(exc)))
                 path.unlink(missing_ok=True)  # a stale spool must not be loaded instead
-                _write_coverage_refusal(spool_dir, item.doc_id, exc, run_started_at)
-                stats.refused_coverage_file = str(spool_dir / COVERAGE_REFUSALS_FILE)
+                try:   # a report only: failing to write it changes no count or outcome
+                    _write_coverage_refusal(spool_dir, item.doc_id, exc, run_started_at)
+                    stats.refused_coverage_file = str(spool_dir / COVERAGE_REFUSALS_FILE)
+                except Exception as write_exc:  # noqa: BLE001
+                    stats.refusals_not_written.append(
+                        (item.doc_id, f"{type(write_exc).__name__}: {write_exc}"))
                 stats.bump(item.payload)
                 progress(item, "refused-coverage")
                 continue
             except Exception as exc:  # noqa: BLE001 — isolate one bad filing
+                if isinstance(exc, MarkdownChangedError):
+                    path.unlink(missing_ok=True)  # a stale spool must not be loaded instead
                 stats.docs_failed += 1
                 stats.errors.append((item.doc_id, f"{type(exc).__name__}: {exc}"))
                 stats.bump(item.payload, failed=1)

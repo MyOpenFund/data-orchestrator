@@ -655,6 +655,17 @@ def test_embed_fails_a_filing_whose_markdown_is_not_the_one_its_sha256_names(cor
     assert {p["sha256"] for p in points.payloads} == {_markdown_sha256(corpus_root, "d1")}
 
 
+def test_a_sha256_mismatch_removes_the_filing_s_stale_spool(corpus_root, spool_dir):
+    """A filing failed for its Markdown's sha256 keeps no spool: load must not pick up the
+    spool of an earlier Markdown for it."""
+    _embed([_item(corpus_root, "d1")], corpus_root, spool_dir)
+    path = stages.spool_path(spool_dir, "d1")
+    assert path.exists()
+    stats = _embed([_item(corpus_root, "d1", sha256="1" * 64)], corpus_root, spool_dir)
+    assert stats.docs_failed == 1 and "sha256" in stats.errors[0][1]
+    assert not path.exists()
+
+
 def _refusals(spool_dir):
     path = spool_dir / stages.COVERAGE_REFUSALS_FILE
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
@@ -689,6 +700,22 @@ def test_every_coverage_refusal_is_written_in_full_beside_the_spools(corpus_root
     _embed(refused[:1], corpus_root, spool_dir, options=ChunkingOptions.v2())
     lines = _refusals(spool_dir)
     assert [line["doc_id"] for line in lines] == ["r0", "r1", "r2", "r0"]
+
+
+def test_a_refusal_that_cannot_be_written_is_reported_and_the_run_goes_on(corpus_root,
+                                                                          spool_dir):
+    """The refusal file is a report: failing to write it changes no count or outcome. The
+    refusal is counted as always, the write failure is named, and the run goes on."""
+    (spool_dir / stages.COVERAGE_REFUSALS_FILE).mkdir(parents=True)   # cannot be appended to
+    refused = _item(corpus_root, "r0")
+    ok = _item(corpus_root, "ok", parts=[("Item 1", "item", ITEM1), ("Item 7", "item", ITEM7)])
+    stats = _embed([refused, ok], corpus_root, spool_dir, options=ChunkingOptions.v2())
+    assert (stats.docs_refused_coverage, stats.docs_done, stats.docs_failed) == (1, 1, 0)
+    assert [doc_id for doc_id, _ in stats.refused_coverage] == ["r0"]
+    assert stats.errors == []
+    assert [doc_id for doc_id, _ in stats.refusals_not_written] == ["r0"]
+    assert "Error" in stats.refusals_not_written[0][1]
+    assert stats.refused_coverage_file is None
 
 
 def test_no_refusal_file_without_a_refusal(corpus_root, spool_dir):
