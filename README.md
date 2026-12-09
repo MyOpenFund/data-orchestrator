@@ -416,8 +416,14 @@ the stages.
   again (`spools_rewritten`). A filing the gate refuses gets no spool and is
   counted apart (`docs_refused_coverage`, named in
   `refused_coverage_doc_ids` and on stderr with the section and the lines
-  lost). A missing file, a sidecar that does not tile the Markdown or of
-  another schema fails that filing, named; the run goes on. Its report is
+  lost). Every refusal is also written whole, one JSON line each (`doc_id`,
+  `section`, `missing`, every lost line in `missing_lines`, `message`,
+  `run_started_at`), to `coverage-refusals.jsonl` in the spool directory,
+  appended run after run: the report names only the first
+  `DATA_ORCHESTRATOR_REPORT_DOC_IDS`. A missing file, a sidecar that does not
+  tile the Markdown or of another schema, or a Markdown whose bytes do not
+  hash to the work item's `sha256` (converted again since plan: plan again)
+  fails that filing, named; the run goes on. Its report is
   appended to `<state dir>/runs.jsonl` (no vault). It also prints and
   reports (`bm25_terms`: `chunks`, `mean`, `median`, and the `avg_len` the
   spools were encoded with) the **BM25 term count of the chunks** of the

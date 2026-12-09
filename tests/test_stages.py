@@ -6,6 +6,7 @@ engine's ``FakeEmbedder``, a fake BM25 encoder and a fake word tokenizer.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 from datetime import date
 from pathlib import Path
@@ -183,8 +184,15 @@ def _payload(doc_id, **over):
     return payload
 
 
+def _markdown_sha256(root: Path, doc_id: str, *, year=2025) -> str:
+    """The sha256 of the Markdown ``_filing`` wrote: what the vault's row carries."""
+    path = root / "raw" / "0000000001" / "A1" / str(year) / f"{doc_id}.md"
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _item(root, doc_id, parts=PARTS, **over) -> stages.WorkItem:
     md, side = _filing(root, doc_id, parts)
+    over.setdefault("sha256", _markdown_sha256(root, doc_id))
     payload = _payload(doc_id, **over)
     return stages.WorkItem(doc_id=doc_id, local_path=md, sections_path=side, payload=payload,
                            title=stages.filing_title_of(payload))
@@ -583,13 +591,16 @@ def test_embed_resumes_and_rewrites_bad_spool(corpus_root, spool_dir):
 def test_embed_re_embeds_a_filing_converted_again(corpus_root, spool_dir):
     """The spool is kept only for the same Markdown: a filing re-converted between two runs
     (a ``refetch``: another ``sha256`` in the work list) is embedded again."""
-    old_sha, new_sha = "1" * 64, "2" * 64
-    _embed([_item(corpus_root, "d1", sha256=old_sha)], corpus_root, spool_dir)
-    same = _embed([_item(corpus_root, "d1", sha256=old_sha)], corpus_root, spool_dir)
+    _embed([_item(corpus_root, "d1")], corpus_root, spool_dir)
+    old_sha = _markdown_sha256(corpus_root, "d1")
+    same = _embed([_item(corpus_root, "d1")], corpus_root, spool_dir)
     assert (same.docs_skipped, same.spools_rewritten) == (1, 0)
     embedder = _fake()
-    changed = _embed([_item(corpus_root, "d1", sha256=new_sha)], corpus_root, spool_dir,
+    reconverted = [("Item 1", "item", ITEM1.replace("partners", "resellers"))] + PARTS[1:]
+    changed = _embed([_item(corpus_root, "d1", parts=reconverted)], corpus_root, spool_dir,
                      embedder=embedder)
+    new_sha = _markdown_sha256(corpus_root, "d1")
+    assert new_sha != old_sha
     assert (changed.docs_skipped, changed.docs_done, changed.spools_rewritten) == (0, 1, 1)
     assert embedder.calls
     points, _ = read_spool(stages.spool_path(spool_dir, "d1"))
@@ -600,9 +611,8 @@ def test_embed_rewrites_an_empty_spool_it_cannot_check(corpus_root, spool_dir):
     """A spool with no chunk carries no payload to compare: it is written again (cheap: no
     chunk means nothing to encode)."""
     parts = [("EX-31.1", "exhibit", EX31)]          # skipped: no chunk
-    _embed([_item(corpus_root, "d1", parts=parts, sha256="1" * 64)], corpus_root, spool_dir)
-    again = _embed([_item(corpus_root, "d1", parts=parts, sha256="1" * 64)], corpus_root,
-                   spool_dir)
+    _embed([_item(corpus_root, "d1", parts=parts)], corpus_root, spool_dir)
+    again = _embed([_item(corpus_root, "d1", parts=parts)], corpus_root, spool_dir)
     assert (again.docs_skipped, again.docs_empty, again.spools_rewritten) == (0, 1, 1)
 
 
@@ -627,6 +637,76 @@ def test_coverage_refusal_counted_no_spool(corpus_root, spool_dir):
     assert "Item 4" in stats.refused_coverage[0][1]
     assert not stages.spool_path(spool_dir, "d1").exists()
     assert stages.spool_path(spool_dir, "d2").exists()
+
+
+def test_embed_fails_a_filing_whose_markdown_is_not_the_one_its_sha256_names(corpus_root,
+                                                                           spool_dir):
+    """The Markdown read must be the one the work item's ``sha256`` names: a copy converted
+    again after plan (or a stale one) would give points whose payload ``sha256`` is not the
+    hash of their text. That filing fails by name; the run goes on."""
+    ok = _item(corpus_root, "d1")
+    stale = _item(corpus_root, "d2", sha256="1" * 64)
+    stats = _embed([stale, ok], corpus_root, spool_dir)
+    assert (stats.docs_done, stats.docs_failed) == (1, 1)
+    assert [doc_id for doc_id, _ in stats.errors] == ["d2"]
+    assert "sha256" in stats.errors[0][1] and "1" * 64 in stats.errors[0][1]
+    assert not stages.spool_path(spool_dir, "d2").exists()
+    points, _ = read_spool(stages.spool_path(spool_dir, "d1"))
+    assert {p["sha256"] for p in points.payloads} == {_markdown_sha256(corpus_root, "d1")}
+
+
+def _refusals(spool_dir):
+    path = spool_dir / stages.COVERAGE_REFUSALS_FILE
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_every_coverage_refusal_is_written_in_full_beside_the_spools(corpus_root, spool_dir,
+                                                                     monkeypatch):
+    """The run report names at most ``DATA_ORCHESTRATOR_REPORT_DOC_IDS`` refused filings and
+    no lost line: each refusal (doc_id, section, every lost line) goes, whole, to one JSON
+    line of a file beside the spools. Outcome and counts do not change."""
+    from data_orchestrator import cli
+
+    monkeypatch.setenv("DATA_ORCHESTRATOR_REPORT_DOC_IDS", "1")
+    refused = [_item(corpus_root, f"r{i}") for i in range(3)]
+    ok = _item(corpus_root, "ok", parts=[("Item 1", "item", ITEM1), ("Item 7", "item", ITEM7)])
+    stats = _embed([*refused, ok], corpus_root, spool_dir, options=ChunkingOptions.v2())
+    assert (stats.docs_refused_coverage, stats.docs_done, stats.docs_failed) == (3, 1, 0)
+    lines = _refusals(spool_dir)
+    assert [line["doc_id"] for line in lines] == ["r0", "r1", "r2"]
+    for line in lines:
+        assert line["section"] == "Item 4"
+        assert line["missing_lines"] == ["# Item 4. Mine Safety Disclosures", "Not applicable."]
+        assert line["missing"] == 2
+        assert "Item 4" in line["message"]
+    assert len({line["run_started_at"] for line in lines}) == 1
+    report = cli._stage_report("embed", stats, "2026-12-09T00:00:00+00:00", corpus=CORPUS,
+                               ratio=0.1)
+    assert report["refused_coverage_doc_ids"] == ["r0"]        # the report keeps its cap
+    assert report["totals"]["docs_refused_coverage"] == 3
+
+    # A later run appends its own refusals; nothing of the earlier run is lost.
+    _embed(refused[:1], corpus_root, spool_dir, options=ChunkingOptions.v2())
+    lines = _refusals(spool_dir)
+    assert [line["doc_id"] for line in lines] == ["r0", "r1", "r2", "r0"]
+
+
+def test_no_refusal_file_without_a_refusal(corpus_root, spool_dir):
+    _embed([_item(corpus_root, "d1")], corpus_root, spool_dir)
+    assert not (spool_dir / stages.COVERAGE_REFUSALS_FILE).exists()
+
+
+def test_a_fatal_error_in_embed_carries_the_statistics_so_far(corpus_root, spool_dir):
+    items = [_item(corpus_root, "d1"), _item(corpus_root, "d2")]
+
+    def on_progress(stats, item, status):
+        if item.doc_id == "d2":
+            raise RuntimeError("disk gone")
+
+    with pytest.raises(RuntimeError) as info:
+        _embed(items, corpus_root, spool_dir, on_progress=on_progress)
+    stats = stages.interrupted_stage_stats(info.value)
+    assert stats is not None and (stats.docs_seen, stats.docs_done) == (2, 2)
 
 
 def test_coverage_max_missing_lines_is_a_parameter(corpus_root, spool_dir):
@@ -1027,7 +1107,7 @@ def _vectors(points):
 def test_pipeline_equals_three_stages(tmp_path, corpus_root):
     _filing(corpus_root, "d1", PARTS)
     _filing(corpus_root, "d2", PARTS[:3])
-    rows = [_row("d1"), _row("d2")]
+    rows = [_row(d, sha256=_markdown_sha256(corpus_root, d)) for d in ("d1", "d2")]
     when = "2026-12-03T10:00:00"
 
     # Three stages, through the work file.
@@ -1082,7 +1162,8 @@ def test_the_pipeline_reopens_the_vault_session_between_embed_and_load(tmp_path,
         events.append(name)
 
     result = stages.run_pipeline(
-        _conn([_row("d1")]), corpus=CORPUS, collection=COLLECTION, doc_types=("A1",),
+        _conn([_row("d1", sha256=_markdown_sha256(corpus_root, "d1"))]), corpus=CORPUS,
+        collection=COLLECTION, doc_types=("A1",),
         year_min=None, year_max=None, limit=None, work_path=tmp_path / "w.jsonl",
         spool_dir=tmp_path / "s", corpus_root=corpus_root, embedder=_fake(),
         sparse=FakeSparse(), options=stages.production_chunking(), tokenizer=FakeTokenizer(),

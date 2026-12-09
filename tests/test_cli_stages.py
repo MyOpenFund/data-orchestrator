@@ -13,7 +13,8 @@ from data_orchestrator import cli, core, stages
 from data_orchestrator.sources.vault import _SELECT_COLUMNS
 
 from .test_cli_args import _DispatchConn
-from .test_stages import PARTS, FakeSparse, FakeTokenizer, FormulaSparse, _filing, _row
+from .test_stages import (PARTS, FakeSparse, FakeTokenizer, FormulaSparse, _filing,
+                          _markdown_sha256, _row)
 
 pytestmark = pytest.mark.filterwarnings(
     "ignore:Payload indexes have no effect in the local Qdrant:UserWarning")
@@ -36,7 +37,8 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("DATA_ORCHESTRATOR_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("DATA_ORCHESTRATOR_EMBEDDING_MODEL", MODEL)
     monkeypatch.setenv("DATA_ORCHESTRATOR_EMBEDDING_DIM", "8")
-    rows = [tuple(r[c] for c in _SELECT_COLUMNS) for r in (_row("d1"), _row("d2"))]
+    rows = [tuple(r[c] for c in _SELECT_COLUMNS)
+            for r in (_row(d, sha256=_markdown_sha256(root, d)) for d in ("d1", "d2"))]
     conn = _DispatchConn([], selection_rows=rows, selection_columns=_SELECT_COLUMNS)
     monkeypatch.setattr(vault_mod, "connect", lambda: conn)
     reports: list[dict] = []
@@ -224,6 +226,39 @@ def test_embed_reports_coverage_refusals_apart_and_by_name(env, monkeypatch, cap
     assert rep["refused_coverage_doc_ids"] == ["d1", "d2"]
     assert rep["outcome"] == "degraded" and rc == 3   # no filing embedded
     assert "coverage" in err and "d1" in err
+
+
+def test_embed_writes_every_coverage_refusal_beside_the_spools(env, monkeypatch, capsys):
+    _plan(env)
+    monkeypatch.setenv("DATA_ORCHESTRATOR_REPORT_DOC_IDS", "1")
+    monkeypatch.setattr(stages, "production_chunking",
+                        lambda: __import__("rag_engine.chunking", fromlist=["x"]).ChunkingOptions.v2())
+    rc = cli.main(["embed", "--work", str(env.work), "--spool", str(env.spool)])
+    err = capsys.readouterr().err
+    (rep,) = _runs_jsonl(env)
+    assert rep["refused_coverage_doc_ids"] == ["d1"] and rc == 3   # cap, outcome unchanged
+    path = env.spool / stages.COVERAGE_REFUSALS_FILE
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [line["doc_id"] for line in lines] == ["d1", "d2"]
+    assert all(line["missing_lines"] for line in lines)
+    assert str(path) in err
+
+
+def test_a_fatal_embed_reports_the_statistics_so_far(env, monkeypatch, capsys):
+    _plan(env)
+
+    def progress(command, every):
+        def on_progress(stats, item, status):
+            if item.doc_id == "d2":
+                raise RuntimeError("disk gone")
+        return on_progress
+
+    monkeypatch.setattr(cli, "_stage_progress", progress)
+    rc = cli.main(["embed", "--work", str(env.work), "--spool", str(env.spool)])
+    assert rc == 1 and "disk gone" in capsys.readouterr().err
+    (rep,) = _runs_jsonl(env)
+    assert rep["outcome"] == "failed"
+    assert (rep["totals"]["docs_seen"], rep["totals"]["docs_new"]) == (2, 2)
 
 
 @pytest.mark.parametrize("revision", [None, "main"])
