@@ -1,6 +1,7 @@
 """The vault's identity (corpus, doc_id), against a real Postgres at the
 schema of vault 12ffd11 (documents contract 1.0.0): two corpora may both
 have a doc_id, and every read and write of this repo tells them apart."""
+import hashlib
 import json
 import os
 
@@ -122,7 +123,11 @@ def company_filing(clean_state, qdrant_addr, tmp_path, monkeypatch):
     case = golden.accepted()["sec_10k"]["row"]
     doc_id = case["doc_id"]
     folder = "raw/0000320193/A1/2024"
+    markdown = "".join(t for *_, t in FILING_PARTS)
+    # A Markdown row's sha256 is the Markdown's (company-corpus: markdown_sha256), not the
+    # golden PDF row's: embed checks the file it reads against it.
     manifest = {**case, "mime_type": "text/markdown", "local_path": f"{folder}/{doc_id}.md",
+                "sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
                 "sections_path": f"{folder}/{doc_id}.sections.json",
                 "markdown_path": f"{folder}/{doc_id}.md", "accepted_at": FILED_ACCEPTED,
                 "sources": [{"name": "aapl-20240928.htm", "type": "10-K",
@@ -141,8 +146,7 @@ def company_filing(clean_state, qdrant_addr, tmp_path, monkeypatch):
         sections.append({"name": name, "kind": kind, "start": start,
                          "end": start + len(text), "source": source})
         start += len(text)
-    (root / manifest["local_path"]).write_text("".join(t for *_, t in FILING_PARTS),
-                                               encoding="utf-8", newline="")
+    (root / manifest["local_path"]).write_text(markdown, encoding="utf-8", newline="")
     (root / manifest["sections_path"]).write_text(json.dumps({
         "schema": 1, "title": "Apple Inc. 10-K for the period ended 2024-09-28, filed "
         "2024-11-01", "form": "10-K", "sections": sections,
