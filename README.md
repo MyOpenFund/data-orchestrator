@@ -841,7 +841,7 @@ distance other than cosine**.
 | corpus | default collection | layout | section doc types |
 |---|---|---|---|
 | `central-bank` | `central-bank-e5b-v1` | one unnamed cosine vector | none |
-| `company` | `company-e5b-v2` | hybrid: the engine's `CollectionLayout` (named dense vector `dense`, sparse BM25 vector `bm25` with IDF, int8 scalar quantisation, all of it on disk unless `DATA_ORCHESTRATOR_QDRANT_PLACEMENT=ram`; original vectors, payload and sparse index always on disk; `entity_value` as tenant: one company's chunks are stored together) | `A1` (10-K Markdown cut by section, with its `sections_path` sidecar) |
+| `company` | `company-e5b-v2` | hybrid: the engine's `CollectionLayout` (named dense vector `dense`, sparse BM25 vector `bm25` with IDF, int8 scalar quantisation, all of it on disk unless `DATA_ORCHESTRATOR_QDRANT_PLACEMENT=ram`; original vectors, payload and sparse index always on disk; `entity_value` as tenant: one company's chunks are stored together, in a collection created since that setting) | `A1` (10-K Markdown cut by section, with its `sections_path` sidecar) |
 
 `--collection` changes the name, never the layout: the corpus decides it.
 `core.prepare_collection` creates or checks a collection with its route's

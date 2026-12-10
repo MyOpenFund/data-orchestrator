@@ -222,8 +222,8 @@ def qdrant_placement(environ=None) -> str:
     """``"disk"`` or ``"ram"``: where a hybrid collection **being created** lives.
 
     ``DATA_ORCHESTRATOR_QDRANT_PLACEMENT`` (trimmed, any case) from ``environ``
-    (default: the process environment, at call time); unset or blank ->
-    ``"disk"``. Raises ``ValueError`` naming the variable on anything else.
+    (default: the process environment, at call time; ``.env`` must be loaded);
+    unset or blank -> ``"disk"``. Raises ``ValueError`` naming the variable on anything else.
     """
     environ = os.environ if environ is None else environ
     raw = environ.get(QDRANT_PLACEMENT_ENV) or ""
