@@ -1521,6 +1521,14 @@ def _print_stage_summary(command: str, stats, elapsed: float | None = None) -> N
               file=sys.stderr)
         for doc_id, message in stats.refused_coverage[:shown]:
             print(f"    - {doc_id}: {message}", file=sys.stderr)
+        if stats.refused_coverage_file:
+            print(f"  every refusal, with every line lost: {stats.refused_coverage_file}",
+                  file=sys.stderr)
+    if stats.refusals_not_written:
+        print(f"warning: {len(stats.refusals_not_written)} coverage refusal(s) could not be "
+              "written to the refusal file (counted all the same):", file=sys.stderr)
+        for doc_id, message in stats.refusals_not_written[:shown]:
+            print(f"    - {doc_id}: {message}", file=sys.stderr)
 
 
 def _stage_report(command: str, stats, started_at: str, *, corpus: str, ratio: float,
@@ -1715,7 +1723,8 @@ def _run_embed(args, route) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except Exception as exc:  # noqa: BLE001 — fatal: best-effort report, honest exit code
-        rep = _stage_fatal_report("embed", started_at, exc, corpus=args.corpus, stats=stats)
+        rep = _stage_fatal_report("embed", started_at, exc, corpus=args.corpus,
+                                  stats=stats or stages.interrupted_stage_stats(exc))
         print(f"error: fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
     finally:
         if embedder is not None:

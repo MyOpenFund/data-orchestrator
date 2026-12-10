@@ -39,11 +39,13 @@ mixed in. A collection that holds points but records no identity is refused whol
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -535,6 +537,12 @@ class StageStats:
     coverage_missing: int = 0
     errors: list = field(default_factory=list)
     refused_coverage: list = field(default_factory=list)
+    #: embed: the file every refusal of this run was written to, whole
+    #: (:data:`COVERAGE_REFUSALS_FILE`); ``None`` without a refusal.
+    refused_coverage_file: str | None = None
+    #: embed: ``(doc_id, error)`` of a refusal that could not be written to that file
+    #: (reported, never a failure: the refusal is counted all the same).
+    refusals_not_written: list = field(default_factory=list)
     by_source: dict = field(default_factory=dict)
     #: embed: ``{BM25 terms of a chunk: chunks}`` over the spools written or kept
     #: (:func:`bm25_term_count`), the measure ``RAG_ENGINE_SPARSE_AVG_LEN`` is set from.
@@ -703,10 +711,40 @@ def read_sections(path: Path) -> list[Section]:
         raise ValueError(f"sidecar {path}: a section lacks name, kind, start or end ({exc})") from exc
 
 
-def _read_markdown(path: Path) -> str:
-    # newline="": the offsets of the sidecar count the file's own newlines.
-    with open(path, encoding="utf-8", newline="") as handle:
-        return handle.read()
+class MarkdownChangedError(ValueError):
+    """The Markdown read does not hash to the work item's ``sha256``."""
+
+
+def _read_markdown(path: Path, sha256: str | None = None) -> str:
+    """The Markdown at ``path``, decoded as is (the offsets of the sidecar count the file's own
+    newlines). Given a ``sha256`` (the work item's), the bytes read must hash to it, else
+    :class:`MarkdownChangedError` (a ``ValueError``): a copy converted again after plan, or a
+    stale one, would give points whose payload ``sha256`` is not the hash of their text."""
+    data = path.read_bytes()
+    if sha256 is not None:
+        found = hashlib.sha256(data).hexdigest()
+        if found != str(sha256).lower():
+            raise MarkdownChangedError(
+                f"{path}: the Markdown's sha256 is {found}, the work item names {sha256} "
+                "(converted again since plan? plan again)")
+    return data.decode("utf-8")
+
+
+#: The file, in the spool directory, that receives every coverage refusal of embed in full,
+#: one JSON line each, appended run after run (the run report names a bounded few).
+COVERAGE_REFUSALS_FILE = "coverage-refusals.jsonl"
+
+
+def _write_coverage_refusal(spool_dir: Path, doc_id: str, exc: CoverageError,
+                            run_started_at: str) -> None:
+    """Append one refusal, whole: the doc_id, the section and every line the chunks lost, as
+    rag-engine's ``CoverageError`` reports them (read defensively: ``missing``, ``section``)."""
+    missing = [str(line) for line in (getattr(exc, "missing", None) or [])]
+    record = {"run_started_at": run_started_at, "doc_id": doc_id,
+              "section": getattr(exc, "section", None), "missing": len(missing),
+              "missing_lines": missing, "message": str(exc)}
+    with open(spool_dir / COVERAGE_REFUSALS_FILE, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def _skip_predicate(skip: Sequence[str]) -> Callable[[Section], bool]:
@@ -764,9 +802,15 @@ def embed_work(
       no encoder call;
     - an unreadable or stale spool is written again (``spools_rewritten``);
     - a ``CoverageError`` counts in ``docs_refused_coverage`` (named in ``refused_coverage``),
-      writes no spool and removes a stale one;
+      writes no spool and removes a stale one; it is written whole (doc_id, section, every
+      lost line) to :data:`COVERAGE_REFUSALS_FILE` in ``spool_dir`` (``refused_coverage_file``;
+      a write that fails is named in ``refusals_not_written`` and the run goes on);
     - any other error (a missing file, a sidecar that does not tile the Markdown, a path the
-      contract refuses) counts in ``docs_failed``, named in ``errors``; the run goes on.
+      contract refuses, a Markdown whose bytes do not hash to the item's ``sha256``: its stale
+      spool is then removed) counts in ``docs_failed``, named in ``errors``; the run goes on.
+
+    An exception that ends the run carries the statistics so far
+    (:func:`interrupted_stage_stats`).
     """
     revision = embedder_revision(embedder)   # before any work: UnpinnedModelError
     layout = layout or CollectionLayout()
@@ -781,75 +825,89 @@ def embed_work(
         "sparse_parameters": None if sparse is None else sparse.parameters,
     }
     skip_section = _skip_predicate(skip)
+    run_started_at = datetime.now(timezone.utc).isoformat()
 
     def progress(item, status):
         if on_progress:
             on_progress(stats, item, status)
 
-    for item in items:
-        stats.docs_seen += 1
-        corpus = item.payload.get("corpus") or "?"
-        try:
-            path = spool_path(spool_dir, item.doc_id)
-        except ValueError as exc:
-            stats.docs_failed += 1
-            stats.errors.append((item.doc_id, f"ValueError: {exc}"))
-            stats.bump(item.payload, failed=1)
-            progress(item, "error")
-            continue
-        existed = path.exists()
-        kept = (_matching_spool(path, {**identity, "doc_id": item.doc_id},
-                                item.payload.get("sha256")) if existed else None)
-        if kept is not None:
-            stats.measure_bm25(kept, identity["sparse_parameters"])
-            stats.docs_skipped += 1
-            stats.bump(item.payload)
-            progress(item, "skip")
-            continue
-        try:
-            markdown_path = join_local_path(corpus_root, item.local_path, corpus)
-            sidecar_path = join_local_path(corpus_root, item.sections_path, corpus,
-                                           field="sections_path")
-            sections = read_sections(sidecar_path)
-            markdown = _read_markdown(markdown_path)
-            points = section_points(
-                markdown, sections, item.doc_id, item.payload, title=item.title,
-                filename=markdown_path.name, embedder=embedder, sparse=sparse,
-                options=options, tokenizer=tokenizer, skip_section=skip_section,
-                max_missing_lines=max_missing_lines, check_digit_lines=check_digit_lines,
-                ingestion_date=ingestion_date)
-            write_spool(path, points, doc_id=item.doc_id, model=identity["model"],
-                        model_revision=identity["model_revision"], chunking=identity["chunking"],
-                        sparse_parameters=identity["sparse_parameters"], layout=layout,
-                        dim=embedder.dim)
-        except CoverageError as exc:
-            stats.docs_refused_coverage += 1
-            stats.refused_coverage.append((item.doc_id, str(exc)))
-            path.unlink(missing_ok=True)  # a stale spool must not be loaded instead
-            stats.bump(item.payload)
-            progress(item, "refused-coverage")
-            continue
-        except Exception as exc:  # noqa: BLE001 — isolate one bad filing
-            stats.docs_failed += 1
-            stats.errors.append((item.doc_id, f"{type(exc).__name__}: {exc}"))
-            stats.bump(item.payload, failed=1)
-            progress(item, "error")
-            continue
-        if existed:
-            stats.spools_rewritten += 1
-        n = len(points.ids)
-        stats.chunks += n
-        stats.coverage_lines += int(points.coverage.get("lines", 0))
-        stats.coverage_missing += int(points.coverage.get("missing", 0))
-        stats.measure_bm25(points, identity["sparse_parameters"])
-        if n == 0:
-            stats.docs_empty += 1
-            stats.bump(item.payload)
-            progress(item, "empty")
-        else:
-            stats.docs_done += 1
-            stats.bump(item.payload, new=1)
-            progress(item, "spooled")
+    try:
+        for item in items:
+            stats.docs_seen += 1
+            corpus = item.payload.get("corpus") or "?"
+            try:
+                path = spool_path(spool_dir, item.doc_id)
+            except ValueError as exc:
+                stats.docs_failed += 1
+                stats.errors.append((item.doc_id, f"ValueError: {exc}"))
+                stats.bump(item.payload, failed=1)
+                progress(item, "error")
+                continue
+            existed = path.exists()
+            kept = (_matching_spool(path, {**identity, "doc_id": item.doc_id},
+                                    item.payload.get("sha256")) if existed else None)
+            if kept is not None:
+                stats.measure_bm25(kept, identity["sparse_parameters"])
+                stats.docs_skipped += 1
+                stats.bump(item.payload)
+                progress(item, "skip")
+                continue
+            try:
+                markdown_path = join_local_path(corpus_root, item.local_path, corpus)
+                sidecar_path = join_local_path(corpus_root, item.sections_path, corpus,
+                                               field="sections_path")
+                sections = read_sections(sidecar_path)
+                markdown = _read_markdown(markdown_path, item.payload.get("sha256"))
+                points = section_points(
+                    markdown, sections, item.doc_id, item.payload, title=item.title,
+                    filename=markdown_path.name, embedder=embedder, sparse=sparse,
+                    options=options, tokenizer=tokenizer, skip_section=skip_section,
+                    max_missing_lines=max_missing_lines, check_digit_lines=check_digit_lines,
+                    ingestion_date=ingestion_date)
+                write_spool(path, points, doc_id=item.doc_id, model=identity["model"],
+                            model_revision=identity["model_revision"],
+                            chunking=identity["chunking"],
+                            sparse_parameters=identity["sparse_parameters"], layout=layout,
+                            dim=embedder.dim)
+            except CoverageError as exc:
+                stats.docs_refused_coverage += 1
+                stats.refused_coverage.append((item.doc_id, str(exc)))
+                path.unlink(missing_ok=True)  # a stale spool must not be loaded instead
+                try:   # a report only: failing to write it changes no count or outcome
+                    _write_coverage_refusal(spool_dir, item.doc_id, exc, run_started_at)
+                    stats.refused_coverage_file = str(spool_dir / COVERAGE_REFUSALS_FILE)
+                except Exception as write_exc:  # noqa: BLE001
+                    stats.refusals_not_written.append(
+                        (item.doc_id, f"{type(write_exc).__name__}: {write_exc}"))
+                stats.bump(item.payload)
+                progress(item, "refused-coverage")
+                continue
+            except Exception as exc:  # noqa: BLE001 — isolate one bad filing
+                if isinstance(exc, MarkdownChangedError):
+                    path.unlink(missing_ok=True)  # a stale spool must not be loaded instead
+                stats.docs_failed += 1
+                stats.errors.append((item.doc_id, f"{type(exc).__name__}: {exc}"))
+                stats.bump(item.payload, failed=1)
+                progress(item, "error")
+                continue
+            if existed:
+                stats.spools_rewritten += 1
+            n = len(points.ids)
+            stats.chunks += n
+            stats.coverage_lines += int(points.coverage.get("lines", 0))
+            stats.coverage_missing += int(points.coverage.get("missing", 0))
+            stats.measure_bm25(points, identity["sparse_parameters"])
+            if n == 0:
+                stats.docs_empty += 1
+                stats.bump(item.payload)
+                progress(item, "empty")
+            else:
+                stats.docs_done += 1
+                stats.bump(item.payload, new=1)
+                progress(item, "spooled")
+    except Exception as exc:
+        _attach(exc, stats)
+        raise
     return stats
 
 
