@@ -43,7 +43,7 @@ keywords = ["rag", "ingestion", "qdrant", "embeddings", "central-bank"]
 dependencies = [
     "psycopg2-binary>=2.9",
     "vault-contract @ git+https://github.com/MyOpenFund/vault@71ccba88a643ccfbe2b2fcdd26ded9d53fd2bee7#subdirectory=contract",
-    "myopenfund-rag-engine[ingest,onnx,torch] @ git+https://github.com/MyOpenFund/rag-engine@85f14ee33b2997d400b2703580ec2dc00cea3c73",
+    "myopenfund-rag-engine[ingest,onnx,torch] @ git+https://github.com/MyOpenFund/rag-engine@afbda385dd641778f70e02e362c7ae88a37ba561",
 ]
 
 [project.optional-dependencies]

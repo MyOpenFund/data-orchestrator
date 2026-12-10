@@ -619,7 +619,7 @@ Install: the version number did not change, so a plain `pip install -e .` may ke
 Use `pip install --force-reinstall --no-deps "$(grep -o '"myopenfund-rag-engine[^"]*"' pyproject.toml | tr -d '"')"`,
 then `python tools/check_engine_pin.py`.
 
-## rag-engine `85f14ee`: the company collection on disk (2026-12)
+## rag-engine `afbda38`: the company collection on disk (2026-12)
 
 A hybrid collection is created with its quantised vectors, its dense index and its payload indexes
 on disk, and the chunks of one company stored together (`entity_value` as tenant).
