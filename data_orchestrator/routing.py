@@ -10,7 +10,7 @@ from __future__ import annotations
 import functools
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from rag_engine.chunking import SUPPORTED_EXTENSIONS
@@ -197,16 +197,56 @@ ROUTING: dict[str, CorpusRoute] = {
     ),
     # The 10-Ks as dated Markdown cut by section (company-corpus artefact
     # "markdown"), in the hybrid collection company-e5b-v2: dense e5 vectors
-    # plus sparse BM25, int8 quantisation, payload on disk (the engine's
-    # CollectionLayout defaults). v1 held the PDFs, single vector.
+    # plus sparse BM25, int8 quantisation, everything on disk (the engine's
+    # CollectionLayout defaults; collection_layout applies this machine's
+    # setting), the chunks of one company stored together (tenant_field: most
+    # questions are about a company). v1 held the PDFs, single vector.
     "company": CorpusRoute(
         corpus="company",
         root_env_key="COMPANY_CORPUS_ROOT",
         collection_version=2,
-        layout=CollectionLayout(),
+        layout=CollectionLayout(tenant_field="entity_value"),
         section_doc_types=("A1",),
     ),
 }
+
+
+# Where the vectors, their index and the payload indexes of a hybrid collection
+# live: on disk (little RAM while nobody searches) or in RAM (faster searches,
+# about 1 KB of RAM per chunk, all the time). Marc 2026-12-10.
+QDRANT_PLACEMENT_ENV = "DATA_ORCHESTRATOR_QDRANT_PLACEMENT"
+QDRANT_PLACEMENTS: tuple[str, ...] = ("disk", "ram")
+
+
+def qdrant_placement(environ=None) -> str:
+    """``"disk"`` or ``"ram"``: where a hybrid collection **being created** lives.
+
+    ``DATA_ORCHESTRATOR_QDRANT_PLACEMENT`` (trimmed, any case) from ``environ``
+    (default: the process environment, at call time); unset or blank ->
+    ``"disk"``. Raises ``ValueError`` naming the variable on anything else.
+    """
+    environ = os.environ if environ is None else environ
+    raw = environ.get(QDRANT_PLACEMENT_ENV) or ""
+    value = raw.strip().lower() or "disk"
+    if value not in QDRANT_PLACEMENTS:
+        raise ValueError(f"{QDRANT_PLACEMENT_ENV}={raw!r} is not one of "
+                         f"{', '.join(QDRANT_PLACEMENTS)}")
+    return value
+
+
+def collection_layout(route: CorpusRoute, environ=None) -> CollectionLayout | None:
+    """The layout of ``route``'s collection with this machine's placement
+    (:func:`qdrant_placement`); ``None`` for one unnamed vector.
+
+    ``ram`` keeps the quantised vectors, their index and the payload indexes
+    in RAM; the original vectors, the payload and the sparse index are on disk
+    either way, as the engine refuses an existing collection that differs.
+    """
+    if route.layout is None:
+        return None
+    ram = qdrant_placement(environ) == "ram"
+    return replace(route.layout, quantization_always_ram=ram, hnsw_on_disk=not ram,
+                   payload_indexes_on_disk=not ram)
 
 
 # Exhibit sections of a company filing that are stored as Markdown but not

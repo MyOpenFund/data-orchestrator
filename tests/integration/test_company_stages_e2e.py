@@ -27,9 +27,10 @@ import pytest
 from qdrant_client import QdrantClient, models
 from rag_engine.config import Settings
 from rag_engine.embedding import FakeEmbedder, ModelSpec
-from rag_engine.store import COMPANY_INDEXES, CollectionLayout, QdrantStore
+from rag_engine.store import COMPANY_INDEXES, QdrantStore
 
 from data_orchestrator import stages
+from data_orchestrator.routing import ROUTING
 from data_orchestrator.payload import manifest_row_to_vault_row
 from tests.test_stages import EX31, ITEM1, ITEM4, ITEM7, MemoryLedger, _filing, _payload
 
@@ -37,7 +38,7 @@ pytestmark = pytest.mark.integration
 
 MODEL = "intfloat/multilingual-e5-base"
 SPEC = ModelSpec(name=MODEL, dim=768, passage_prefix="passage: ", query_prefix="query: ")
-LAYOUT = CollectionLayout()
+LAYOUT = ROUTING["company"].layout
 SKIP = ("EX-31", "EX-32", "EX-10")
 TABLE = ("# Item 8. Financial Statements\n\n"
          "| | | |\n|---|---|---|\n| | 2025 | 2024 |\n| Revenue | 1,200 | 1,071 |\n"
@@ -122,6 +123,11 @@ def test_embed_then_load_into_a_real_hybrid_collection(tmp_path, tools, target):
     assert set(info.config.params.vectors) == {"dense"}
     assert info.config.params.sparse_vectors["bm25"].modifier == models.Modifier.IDF
     assert set(info.payload_schema) >= {field for field, _ in COMPANY_INDEXES}
+    # on disk by default, the chunks of one company together
+    assert info.config.hnsw_config.on_disk is True
+    assert info.config.quantization_config.scalar.always_ram is False
+    assert all(info.payload_schema[field].params.on_disk for field, _ in COMPANY_INDEXES)
+    assert info.payload_schema["entity_value"].params.is_tenant is True
     assert info.config.metadata[stages.IDENTITY_METADATA_KEY] == identity.as_dict()
     assert stages.recorded_identity(store, name) == identity
 

@@ -17,8 +17,10 @@ keywords = ["rag", "ingestion", "qdrant", "embeddings", "central-bank"]
 # distribution myopenfund-rag-engine since 0.3.0), pinned by commit: the engine
 # decides point ids, payloads and where documents are cut, so a new commit is
 # taken on purpose, with tests/test_engine_parity.py and tests/test_routing.py
-# (supported extensions) as the guards. The commit pinned today is the merge
-# commit of rag-engine PR #20 (the coverage gate no longer refuses a filing that
+# (supported extensions) as the guards. The commit pinned today is
+# rag-engine PR #21 (a hybrid collection on disk by default, its payload
+# indexes placed by the layout), on top of PR #20 (the coverage gate no longer
+# refuses a filing that
 # lost nothing, and long paragraphs marked as headings are kept; the chunks of
 # the filings accepted before are unchanged), on top of 0.3.1 (a table's years
 # row repeated alone when its head does not fit) and 0.3.0 (the hybrid collection layout,
@@ -41,7 +43,7 @@ keywords = ["rag", "ingestion", "qdrant", "embeddings", "central-bank"]
 dependencies = [
     "psycopg2-binary>=2.9",
     "vault-contract @ git+https://github.com/MyOpenFund/vault@71ccba88a643ccfbe2b2fcdd26ded9d53fd2bee7#subdirectory=contract",
-    "myopenfund-rag-engine[ingest,onnx,torch] @ git+https://github.com/MyOpenFund/rag-engine@527b83eca34603476422694745d5c0052857ca6f",
+    "myopenfund-rag-engine[ingest,onnx,torch] @ git+https://github.com/MyOpenFund/rag-engine@414bdb8096f2280dd88005f74a39bb0de580164b",
 ]
 
 [project.optional-dependencies]

@@ -196,11 +196,45 @@ def test_company_collection_is_v2(monkeypatch):
     monkeypatch.delenv("RAG_ENGINE_MODEL", raising=False)
     route = routing.ROUTING["company"]
     assert route.collection_version == 2
-    assert route.layout == CollectionLayout()
+    assert route.layout == CollectionLayout(tenant_field="entity_value")
     assert route.section_doc_types == ("A1",)
     assert routing.collection_name("company") == "company-e5b-v2"
     # the route's version follows the model tag like any collection name
     assert routing.collection_name("company", model_name="org/Other") == "company-other-v2"
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", "disk", " Disk "])
+def test_the_company_collection_is_on_disk_by_default(value):
+    environ = {} if value is None else {routing.QDRANT_PLACEMENT_ENV: value}
+    layout = routing.collection_layout(routing.ROUTING["company"], environ)
+    assert layout == routing.ROUTING["company"].layout
+    assert (layout.quantization_always_ram, layout.hnsw_on_disk,
+            layout.payload_indexes_on_disk) == (False, True, True)
+
+
+def test_the_company_collection_can_be_kept_in_ram():
+    layout = routing.collection_layout(routing.ROUTING["company"],
+                                       {routing.QDRANT_PLACEMENT_ENV: "RAM"})
+    assert (layout.quantization_always_ram, layout.hnsw_on_disk,
+            layout.payload_indexes_on_disk) == (True, False, False)
+    # what the engine compares with an existing collection does not move
+    assert (layout.vectors_on_disk, layout.payload_on_disk, layout.sparse_index_on_disk,
+            layout.tenant_field) == (True, True, True, "entity_value")
+
+
+def test_a_single_vector_collection_has_no_placement():
+    assert routing.collection_layout(routing.ROUTING["central-bank"],
+                                     {routing.QDRANT_PLACEMENT_ENV: "ram"}) is None
+
+
+def test_an_unknown_placement_is_refused(monkeypatch, capsys):
+    from data_orchestrator import cli
+
+    with pytest.raises(ValueError, match=routing.QDRANT_PLACEMENT_ENV):
+        routing.qdrant_placement({routing.QDRANT_PLACEMENT_ENV: "ssd"})
+    monkeypatch.setenv(routing.QDRANT_PLACEMENT_ENV, "ssd")
+    assert cli.main(["cb_corpus", "--no-vault", "--count-only"]) == 2
+    assert routing.QDRANT_PLACEMENT_ENV in capsys.readouterr().err
 
 
 def test_central_bank_unchanged(monkeypatch):

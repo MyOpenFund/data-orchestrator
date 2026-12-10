@@ -142,7 +142,8 @@ def prepare_collection(store: QdrantStore, collection: str, dim: int, *,
     - a ``CollectionLayout``: ``store.ensure_collection(collection, dim,
       layout=layout)`` (the hybrid collection, created or checked: named dense
       and sparse vectors, quantisation, on-disk settings), then
-      ``store.ensure_payload_indexes(collection, payload_indexes(layout))``.
+      ``store.ensure_payload_indexes(collection, payload_indexes(layout),
+      layout=layout)`` (created on disk or in RAM, as the layout says).
       Returns the indexes created now.
 
     A collection that is not what ``layout`` asks for (a single-vector
@@ -156,7 +157,7 @@ def prepare_collection(store: QdrantStore, collection: str, dim: int, *,
             store.ensure_collection(collection, dim)
             return []
         store.ensure_collection(collection, dim, layout=layout)
-        return store.ensure_payload_indexes(collection, payload_indexes(layout))
+        return store.ensure_payload_indexes(collection, payload_indexes(layout), layout=layout)
     except CollectionMismatchError as exc:
         raise CollectionMismatchError(f"{exc}: use another --collection") from exc
 

@@ -1139,9 +1139,9 @@ class _IndexSpy:
         self.calls = []
         real = store.ensure_payload_indexes
 
-        def spy(collection, indexes=None):
-            self.calls.append((collection, indexes))
-            return real(collection, indexes)
+        def spy(collection, indexes=None, *, layout=None):
+            self.calls.append((collection, indexes, layout))
+            return real(collection, indexes, layout=layout)
 
         monkeypatch.setattr(store, "ensure_payload_indexes", spy)
 
@@ -1193,7 +1193,7 @@ def test_prepare_collection_creates_the_hybrid_layout_and_the_company_indexes(
     store.check_collection("company-e5b-v2", DIM, layout=layout)  # raises on a mismatch
     params = client.get_collection("company-e5b-v2").config.params
     assert set(params.vectors) == {layout.dense} and set(params.sparse_vectors) == {layout.sparse}
-    assert spy.calls == [("company-e5b-v2", COMPANY_INDEXES)]
+    assert spy.calls == [("company-e5b-v2", COMPANY_INDEXES, layout)]
     # a second call finds the collection as it should be
     prepare_collection(store, "company-e5b-v2", DIM, layout=layout)
 

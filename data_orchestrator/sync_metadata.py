@@ -271,6 +271,15 @@ def collection_indexes(store, collection: str, layout) -> tuple[tuple[str, str],
     return None
 
 
+def index_layout():
+    """The layout that says where the payload indexes of a hybrid collection
+    go: the company route's, the one hybrid collection there is, with this
+    machine's placement. :func:`collection_indexes` tells a hybrid one."""
+    from .routing import ROUTING, collection_layout
+
+    return collection_layout(ROUTING["company"])
+
+
 def payload_schema(store, collection: str) -> dict:
     """The payload indexes of ``collection``: {field: kind}. A missing collection is a SyncError."""
     try:
@@ -423,7 +432,8 @@ def run_sync(
     stats.indexes_missing = [f for f, _kind in wanted if f not in schema]
     if write and create_indexes and stats.indexes_missing:
         stats.indexes_created = (store.ensure_payload_indexes(collection) if indexes is None
-                                 else store.ensure_payload_indexes(collection, indexes))
+                                 else store.ensure_payload_indexes(
+                                     collection, indexes, layout=index_layout()))
 
     rows = ledger_rows(conn, corpus, collection, doc_ids=doc_ids, limit=limit)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
