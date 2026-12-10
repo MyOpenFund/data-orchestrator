@@ -60,7 +60,10 @@ from .core import (
     payload_indexes, source_label,
 )
 from .payload import dropped_extra_keys
-from .routing import ROUTING, collection_name, skipped_exhibit_types, supported_mime_types
+from .routing import (
+    ROUTING, collection_layout, collection_name, qdrant_placement, skipped_exhibit_types,
+    supported_mime_types,
+)
 from .sources import cb_corpus as cb_corpus_source
 
 
@@ -69,7 +72,7 @@ def _route_layout(corpus: str | None):
     vector, or a corpus without a route). The corpus decides it, whatever
     ``--collection`` names."""
     route = ROUTING.get(corpus) if corpus is not None else None
-    return None if route is None else route.layout
+    return None if route is None else collection_layout(route)
 
 
 def state_dir() -> Path:
@@ -655,6 +658,7 @@ def main(argv: list[str] | None = None) -> int:
         # DATA_ORCHESTRATOR_SKIP_EXHIBIT_TYPES: a typo would skip nothing,
         # silently; refused here like the other settings.
         skipped_exhibit_types()
+        qdrant_placement()  # DATA_ORCHESTRATOR_QDRANT_PLACEMENT: exit 2 here, not mid-run
         # The settings of the company stages (coverage gate, keep spool).
         from . import stages as _stages
 
@@ -1037,7 +1041,8 @@ def _sync_metadata(args) -> int:
         try:
             indexes = sm.collection_indexes(store, collection, layout)
             created = (store.ensure_payload_indexes(collection) if indexes is None
-                       else store.ensure_payload_indexes(collection, indexes))
+                       else store.ensure_payload_indexes(
+                           collection, indexes, layout=sm.index_layout()))
         except Exception as exc:  # noqa: BLE001 — a clean fatal line, never a traceback
             print(f"error: fatal: {type(exc).__name__}: {exc}{_sync_advice(exc, collection)}",
                   file=sys.stderr)
@@ -1714,7 +1719,7 @@ def _run_embed(args, route) -> int:
             embedder=embedder, sparse=sparse, options=stages.production_chunking(),
             tokenizer=tokenizer, skip=knobs.skipped_exhibit_types,
             max_missing_lines=knobs.max_missing_lines,
-            check_digit_lines=knobs.check_digit_lines, layout=route.layout,
+            check_digit_lines=knobs.check_digit_lines, layout=collection_layout(route),
             on_progress=_stage_progress("embed", args.progress_every))
         _print_stage_summary("embed", stats, time.time() - t0)
         rep = _stage_report("embed", stats, started_at, corpus=args.corpus,
@@ -1778,7 +1783,7 @@ def _run_load(args, route, collection: str) -> int:
               f"(keep spool: {'yes' if keep else 'no'})")
         stats = stages.load_work(
             items, spool_dir=Path(args.spool).expanduser(), store=store,
-            collection=collection, layout=route.layout, ledger=ledger, identity=identity,
+            collection=collection, layout=collection_layout(route), ledger=ledger, identity=identity,
             dim=settings.model_dim, keep_spool=keep,
             guard=_lock_guard(vault_mod, conn, collection, "load"),
             on_progress=_stage_progress("load", args.progress_every))
@@ -1885,7 +1890,7 @@ def _run_pipeline(args, route, collection: str) -> int:
             spool_dir=spool_dir, corpus_root=corpus_root(args.corpus),
             embedder=embedder, sparse=sparse, options=stages.production_chunking(),
             tokenizer=tokenizer, skip=knobs.skipped_exhibit_types, store=store,
-            layout=route.layout, ledger=ledger, identity=identity,
+            layout=collection_layout(route), ledger=ledger, identity=identity,
             dim=settings.model_dim, max_missing_lines=knobs.max_missing_lines,
             check_digit_lines=knobs.check_digit_lines, keep_spool=keep,
             guard=_lock_guard(vault_mod, conn, collection, "vault pipeline"),

@@ -618,3 +618,29 @@ accepted. Existing spools and collections stay valid; re-run `embed` for the ref
 Install: the version number did not change, so a plain `pip install -e .` may keep the old engine.
 Use `pip install --force-reinstall --no-deps "$(grep -o '"myopenfund-rag-engine[^"]*"' pyproject.toml | tr -d '"')"`,
 then `python tools/check_engine_pin.py`.
+
+## rag-engine `afbda38`: the company collection on disk (2026-12)
+
+A hybrid collection is created with its quantised vectors, its dense index and its payload indexes
+on disk, and the chunks of one company stored together (`entity_value` as tenant).
+`DATA_ORCHESTRATOR_QDRANT_PLACEMENT=ram` keeps them in RAM. The chunks and their vectors are the
+same: spools stay valid, nothing is embedded again. The chunking label and the ledger do not change.
+
+A collection created before keeps its placement and stays usable. To move its vectors and index to
+disk (Qdrant rewrites them in the background: the collection is `yellow`, then `green`):
+
+```bash
+curl -X PATCH "http://$QDRANT_HOST:$QDRANT_PORT/collections/company-e5b-v2" \
+  -H "api-key: $QDRANT_API_KEY" -H "content-type: application/json" \
+  -d '{"hnsw_config": {"on_disk": true}, "quantization_config": {"scalar": {"type": "int8", "always_ram": false}}}'
+```
+
+and the opposite values to move them to RAM. A payload index moves when it is deleted
+(`DELETE /collections/<name>/index/<field>`) and created again by
+`data-orchestrator sync-metadata --corpus company --create-indexes`; until then a filter on that
+field reads every chunk. Doing so for `entity_value` is also what stores one company's chunks together
+in a collection created before.
+
+Install: the version number did not change, so use
+`pip install --force-reinstall --no-deps "$(grep -o '"myopenfund-rag-engine[^"]*"' pyproject.toml | tr -d '"')"`,
+then `python tools/check_engine_pin.py`.

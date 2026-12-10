@@ -14,6 +14,7 @@ from rag_engine.store import MissingIndexError, QdrantAuthError, QdrantStore
 
 from data_orchestrator import cli
 from data_orchestrator import sync_metadata as sm
+from data_orchestrator.routing import ROUTING
 
 # qdrant-client's local mode keeps no payload index and warns when asked for one
 # (a --write creates the engine's indexes first).
@@ -905,9 +906,10 @@ def test_cli_create_indexes_of_the_company_route_are_the_company_ones(cli_env, c
     store, _conn = cli_env
     calls = []
     monkeypatch.setattr(store, "ensure_payload_indexes",
-                        lambda c, indexes=None: calls.append((c, indexes)) or ["section"])
+                        lambda c, indexes=None, *, layout=None:
+                        calls.append((c, indexes, layout)) or ["section"])
     assert cli.main(["sync-metadata", "--corpus", "company", "--create-indexes"]) == 0
-    assert calls == [("company-e5b-v2", COMPANY_INDEXES)]
+    assert calls == [("company-e5b-v2", COMPANY_INDEXES, ROUTING["company"].layout)]
     assert "Payload indexes created on 'company-e5b-v2': section" in capsys.readouterr().out
 
 
@@ -917,15 +919,15 @@ def test_run_sync_reads_and_creates_the_indexes_it_is_given(tmp_path):
     calls = []
 
     class Recording(QdrantStore):
-        def ensure_payload_indexes(self, collection, indexes=None):
-            calls.append((collection, indexes))
+        def ensure_payload_indexes(self, collection, indexes=None, *, layout=None):
+            calls.append((collection, indexes, layout))
             return ["section"]
 
     store = Recording(client=QdrantClient(":memory:"), settings=Settings())
     store.ensure_collection(COLLECTION, 4)
     stats, _ = run(LedgerConn([]), store, tmp_path, write=True, indexes=COMPANY_INDEXES)
     assert "accepted_at" in stats.indexes_missing and "corpus" not in stats.indexes_missing
-    assert calls == [(COLLECTION, COMPANY_INDEXES)]
+    assert calls == [(COLLECTION, COMPANY_INDEXES, ROUTING["company"].layout)]
 
 
 # ---------------------------------------------------------------------------
@@ -936,8 +938,6 @@ def test_run_sync_reads_and_creates_the_indexes_it_is_given(tmp_path):
 # ---------------------------------------------------------------------------
 def test_collection_indexes_follow_the_collection_s_vectors():
     from rag_engine.store import COMPANY_INDEXES
-
-    from data_orchestrator.routing import ROUTING
 
     layout = ROUTING["company"].layout
     store = make_store()                                   # COLLECTION: one unnamed vector
@@ -980,12 +980,11 @@ def test_cli_create_indexes_on_a_hybrid_collection_named_under_central_bank(
         cli_env, monkeypatch):
     from rag_engine.store import COMPANY_INDEXES
 
-    from data_orchestrator.routing import ROUTING
-
     store, _conn = cli_env
     store.ensure_collection("hybrid", 4, layout=ROUTING["company"].layout)
     calls = []
     monkeypatch.setattr(store, "ensure_payload_indexes",
-                        lambda c, indexes=None: calls.append((c, indexes)) or [])
+                        lambda c, indexes=None, *, layout=None:
+                        calls.append((c, indexes, layout)) or [])
     assert cli.main(["sync-metadata", "--collection", "hybrid", "--create-indexes"]) == 0
-    assert calls == [("hybrid", COMPANY_INDEXES)]
+    assert calls == [("hybrid", COMPANY_INDEXES, ROUTING["company"].layout)]

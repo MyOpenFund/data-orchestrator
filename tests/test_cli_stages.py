@@ -336,6 +336,39 @@ def test_load_upserts_records_and_deletes_the_spools(env, capsys):
     assert any("pg_try_advisory_lock_shared" in sql for sql, _ in env.conn.executed)
 
 
+@pytest.mark.parametrize("command", ["load", "pipeline", "sync-metadata", "sync-metadata write"])
+def test_every_command_that_creates_takes_the_placement_setting(env, monkeypatch, command):
+    """DATA_ORCHESTRATOR_QDRANT_PLACEMENT reaches the store whatever creates the collection or
+    its indexes."""
+    from rag_engine.store import COMPANY_INDEXES
+
+    from data_orchestrator import sync_metadata as sm
+
+    _plan(env)
+    _embed(env)
+    monkeypatch.setenv("DATA_ORCHESTRATOR_QDRANT_PLACEMENT", "ram")
+    layouts = []
+    for name in ("ensure_collection", "ensure_payload_indexes"):
+        real = getattr(env.store, name)
+        monkeypatch.setattr(env.store, name, lambda *a, _real=real, **k: (
+            layouts.append(k.get("layout")), _real(*a, **k))[1])
+    if command == "load":
+        assert cli.main(["load", "--work", str(env.work), "--spool", str(env.spool)]) == 0
+    elif command == "pipeline":
+        assert cli.main(["vault", "--corpus", "company", "--pipeline"]) == 0
+    elif command == "sync-metadata":
+        env.store.ensure_collection("company-e5b-v2", 8, layout=sm.index_layout())
+        assert cli.main(["sync-metadata", "--corpus", "company", "--create-indexes"]) == 0
+    else:
+        env.store.ensure_collection("company-e5b-v2", 8, layout=sm.index_layout())
+        monkeypatch.setattr(sm, "ledger_rows", lambda *a, **k: [])
+        sm.run_sync(None, env.store, collection="company-e5b-v2", corpus="company",
+                    csv_path=env.tmp / "sync.csv", write=True, indexes=COMPANY_INDEXES)
+    assert len(layouts) >= 2
+    assert all(layout.quantization_always_ram and not layout.hnsw_on_disk
+               and not layout.payload_indexes_on_disk for layout in layouts)
+
+
 def test_load_without_the_spool_directory_is_a_usage_error(env, monkeypatch, capsys):
     """A mistyped --spool would otherwise count every filing as having no spool, exit 0."""
     import data_orchestrator.vault as vault_mod
