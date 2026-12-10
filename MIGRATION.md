@@ -608,3 +608,13 @@ Central-bank collections are unaffected (single-vector, v1).
 Install: `pip install --force-reinstall --no-deps "$(grep -o '"myopenfund-rag-engine[^"]*"' pyproject.toml | tr -d '"')"`
 (the engine version changed, so a plain `pip install -e .` would also do), then `python tools/check_engine_pin.py`.
 
+## rag-engine `527b83e`: no refusal without a loss (2026-12)
+
+Same version number (0.3.1) and same chunking label: the coverage gate no longer refuses a filing
+that lost nothing, and a long paragraph marked as a heading is kept whole. Measured on the 10-K
+corpus: the 15,254 filings accepted before give the same points, and 782 of the 783 refused are now
+accepted. Existing spools and collections stay valid; re-run `embed` for the refused filings only.
+
+Install: the version number did not change, so a plain `pip install -e .` may keep the old engine.
+Use `pip install --force-reinstall --no-deps "$(grep -o '"myopenfund-rag-engine[^"]*"' pyproject.toml | tr -d '"')"`,
+then `python tools/check_engine_pin.py`.
