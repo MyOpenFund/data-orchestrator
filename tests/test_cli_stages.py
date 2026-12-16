@@ -244,6 +244,22 @@ def test_embed_writes_every_coverage_refusal_beside_the_spools(env, monkeypatch,
     assert str(path) in err
 
 
+def test_embed_reports_the_stale_spools_it_removed(env, monkeypatch, capsys):
+    _plan(env)
+    assert cli.main(["embed", "--work", str(env.work), "--spool", str(env.spool)]) == 0
+    monkeypatch.setattr(stages, "production_chunking",
+                        lambda: __import__("rag_engine.chunking", fromlist=["x"]).ChunkingOptions.v2())
+    capsys.readouterr()
+    rc = cli.main(["embed", "--work", str(env.work), "--spool", str(env.spool)])
+    captured = capsys.readouterr()
+    first, second = _runs_jsonl(env)
+    assert first["totals"]["spools_removed"] == 0
+    assert second["totals"]["spools_removed"] == 2 and rc == 3     # outcome unchanged
+    assert "spools removed   : 2" in captured.out
+    assert "2 spool(s) removed" in captured.err
+    assert not any(p.suffix == ".npz" for p in env.spool.iterdir())
+
+
 def test_embed_names_a_refusal_it_could_not_write(env, monkeypatch, capsys):
     _plan(env)
     monkeypatch.setattr(stages, "production_chunking",
