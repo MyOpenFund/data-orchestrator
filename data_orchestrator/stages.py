@@ -43,6 +43,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -772,6 +773,21 @@ def _matching_spool(path: Path, expected: Mapping, sha256: str | None = None):
     return points
 
 
+def _remove_stale_spool(path: Path, doc_id: str, stats: StageStats) -> str:
+    """Remove the spool of a filing that failed or was refused (it did not match), counted in
+    ``stats.spools_removed``; ``""``. An ``OSError`` is not counted and never ends the run: it
+    is printed on stderr and returned as a note for the filing's error."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        note = f" (its stale spool {path} was not removed: {type(exc).__name__}: {exc}; " \
+               "delete it by hand before load)"
+        print(f"warning: {doc_id}:{note}", file=sys.stderr)
+        return note
+    stats.spools_removed += 1
+    return ""
+
+
 def embed_work(
     items: Iterable[WorkItem],
     *,
@@ -814,7 +830,8 @@ def embed_work(
       (``spools_removed``); the run goes on.
 
     Only a spool that did not match is ever removed: a kept one is skipped before any file of
-    the filing is read.
+    the filing is read. A removal that fails (``OSError``) is named in the filing's entry and on
+    stderr, not counted, and the run goes on.
 
     An exception that ends the run carries the statistics so far
     (:func:`interrupted_stage_stats`).
@@ -878,10 +895,10 @@ def embed_work(
                             dim=embedder.dim)
             except CoverageError as exc:
                 stats.docs_refused_coverage += 1
-                stats.refused_coverage.append((item.doc_id, str(exc)))
+                message = str(exc)
                 if existed:   # a stale spool must not be loaded instead
-                    path.unlink(missing_ok=True)
-                    stats.spools_removed += 1
+                    message += _remove_stale_spool(path, item.doc_id, stats)
+                stats.refused_coverage.append((item.doc_id, message))
                 try:   # a report only: failing to write it changes no count or outcome
                     _write_coverage_refusal(spool_dir, item.doc_id, exc, run_started_at)
                     stats.refused_coverage_file = str(spool_dir / COVERAGE_REFUSALS_FILE)
@@ -892,11 +909,11 @@ def embed_work(
                 progress(item, "refused-coverage")
                 continue
             except Exception as exc:  # noqa: BLE001 — isolate one bad filing
+                message = f"{type(exc).__name__}: {exc}"
                 if existed:   # it did not match: a stale spool must not be loaded instead
-                    path.unlink(missing_ok=True)
-                    stats.spools_removed += 1
+                    message += _remove_stale_spool(path, item.doc_id, stats)
                 stats.docs_failed += 1
-                stats.errors.append((item.doc_id, f"{type(exc).__name__}: {exc}"))
+                stats.errors.append((item.doc_id, message))
                 stats.bump(item.payload, failed=1)
                 progress(item, "error")
                 continue

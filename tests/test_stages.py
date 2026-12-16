@@ -662,9 +662,9 @@ def test_a_sha256_mismatch_removes_the_filing_s_stale_spool(corpus_root, spool_d
     path = stages.spool_path(spool_dir, "d1")
     assert path.exists()
     stats = _embed([_item(corpus_root, "d1", sha256="1" * 64)], corpus_root, spool_dir)
+    assert not path.exists()
     assert stats.docs_failed == 1 and "sha256" in stats.errors[0][1]
     assert stats.spools_removed == 1
-    assert not path.exists()
 
 
 def test_any_failure_removes_a_pre_existing_spool_that_does_not_match(corpus_root, spool_dir):
@@ -678,9 +678,9 @@ def test_any_failure_removes_a_pre_existing_spool_that_does_not_match(corpus_roo
     item = _item(corpus_root, "d1", parts=reconverted)
     (corpus_root / item.sections_path).unlink()
     stats = _embed([item], corpus_root, spool_dir)
+    assert not path.exists()
     assert (stats.docs_failed, stats.spools_removed) == (1, 1)
     assert "sections.json" in stats.errors[0][1]
-    assert not path.exists()
 
 
 def test_a_failure_without_a_spool_removes_nothing(corpus_root, spool_dir):
@@ -697,8 +697,52 @@ def test_a_kept_spool_is_never_removed(corpus_root, spool_dir):
     _embed([item], corpus_root, spool_dir)
     (corpus_root / item.sections_path).unlink()
     stats = _embed([item], corpus_root, spool_dir)
-    assert (stats.docs_skipped, stats.docs_failed, stats.spools_removed) == (1, 0, 0)
     assert stages.spool_path(spool_dir, "d1").exists()
+    assert (stats.docs_skipped, stats.docs_failed, stats.spools_removed) == (1, 0, 0)
+
+
+def _undeletable(monkeypatch, path):
+    """``Path.unlink`` of ``path`` raises ``PermissionError``; any other path unlinks."""
+    real = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+
+def test_a_stale_spool_that_cannot_be_removed_is_named_and_the_run_goes_on(
+        corpus_root, spool_dir, monkeypatch, capsys):
+    _embed([_item(corpus_root, "d1")], corpus_root, spool_dir)
+    path = stages.spool_path(spool_dir, "d1")
+    reconverted = [("Item 1", "item", ITEM1.replace("partners", "resellers"))] + PARTS[1:]
+    item = _item(corpus_root, "d1", parts=reconverted)
+    (corpus_root / item.sections_path).unlink()
+    _undeletable(monkeypatch, path)
+    stats = _embed([item, _item(corpus_root, "d2")], corpus_root, spool_dir)
+    assert path.exists()
+    assert (stats.docs_failed, stats.docs_done, stats.spools_removed) == (1, 1, 0)
+    message = dict(stats.errors)["d1"]
+    assert "sections.json" in message and "not removed" in message
+    assert "Permission denied" in message
+    err = capsys.readouterr().err
+    assert "d1" in err and "not removed" in err
+
+
+def test_a_refused_filing_s_spool_that_cannot_be_removed_is_named(corpus_root, spool_dir,
+                                                                    monkeypatch, capsys):
+    items = [_item(corpus_root, "d1")]
+    _embed(items, corpus_root, spool_dir)
+    path = stages.spool_path(spool_dir, "d1")
+    path.write_bytes(b"not a spool")
+    _undeletable(monkeypatch, path)
+    stats = _embed(items, corpus_root, spool_dir, options=ChunkingOptions.v2())
+    assert path.exists()
+    assert (stats.docs_refused_coverage, stats.docs_failed, stats.spools_removed) == (1, 0, 0)
+    assert "not removed" in stats.refused_coverage[0][1]
+    assert "not removed" in capsys.readouterr().err
 
 
 def _refusals(spool_dir):
@@ -784,8 +828,8 @@ def test_a_coverage_refusal_removes_a_stale_spool(corpus_root, spool_dir):
     path = stages.spool_path(spool_dir, "d1")
     path.write_bytes(b"not a spool")       # unreadable: embed redoes it
     stats = _embed(items, corpus_root, spool_dir, options=ChunkingOptions.v2())
-    assert (stats.docs_refused_coverage, stats.spools_removed) == (1, 1)
     assert not path.exists()
+    assert (stats.docs_refused_coverage, stats.spools_removed) == (1, 1)
 
 
 def test_a_filing_without_sidecar_or_tiling_is_named_and_the_run_goes_on(corpus_root, spool_dir):
