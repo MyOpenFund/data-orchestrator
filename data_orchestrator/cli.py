@@ -1498,6 +1498,11 @@ def _print_stage_summary(command: str, stats, elapsed: float | None = None) -> N
     if command == "embed":
         print(f"  refused coverage : {stats.docs_refused_coverage}")
         print(f"  spools rewritten : {stats.spools_rewritten}")
+        print(f"  spools removed   : {stats.spools_removed}")
+        if stats.spools_removed:
+            print(f"warning: {stats.spools_removed} spool(s) removed: they did not match and "
+                  "their filing failed or was refused (load will not find them)",
+                  file=sys.stderr)
     if command == "load":
         print(f"  no spool         : {stats.docs_no_spool}")
         if stats.spools_not_removed:
@@ -1560,6 +1565,7 @@ def _stage_report(command: str, stats, started_at: str, *, corpus: str, ratio: f
     }
     if command == "embed":
         totals["spools_rewritten"] = stats.spools_rewritten
+        totals["spools_removed"] = stats.spools_removed
     if command == "load":
         totals["docs_no_spool"] = stats.docs_no_spool
         totals["spools_not_removed"] = len(stats.spools_not_removed)

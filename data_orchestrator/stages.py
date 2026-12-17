@@ -43,6 +43,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -520,7 +521,9 @@ class StageStats:
     in ``errors``; ``docs_refused_coverage``: refused by the coverage gate (embed), named in
     ``refused_coverage``, never a failure of the stage; ``docs_no_spool`` (load): no spool to
     load (not embedded, or refused by the gate); ``spools_rewritten`` (embed): an unreadable
-    or stale spool written again. ``coverage_lines`` / ``coverage_missing``: the coverage
+    or stale spool written again; ``spools_removed`` (embed): a spool that did not match,
+    removed because its filing failed or was refused by the gate (load must not pick it up).
+    ``coverage_lines`` / ``coverage_missing``: the coverage
     result summed over the filings spooled or loaded.
     """
 
@@ -532,6 +535,7 @@ class StageStats:
     docs_refused_coverage: int = 0
     docs_no_spool: int = 0
     spools_rewritten: int = 0
+    spools_removed: int = 0
     chunks: int = 0
     coverage_lines: int = 0
     coverage_missing: int = 0
@@ -769,6 +773,21 @@ def _matching_spool(path: Path, expected: Mapping, sha256: str | None = None):
     return points
 
 
+def _remove_stale_spool(path: Path, doc_id: str, stats: StageStats) -> str:
+    """Remove the spool of a filing that failed or was refused (it did not match), counted in
+    ``stats.spools_removed``; ``""``. An ``OSError`` is not counted and never ends the run: it
+    is printed on stderr and returned as a note for the filing's error."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        note = f" (its stale spool {path} was not removed: {type(exc).__name__}: {exc}; " \
+               "delete it by hand before load)"
+        print(f"warning: {doc_id}:{note}", file=sys.stderr)
+        return note
+    stats.spools_removed += 1
+    return ""
+
+
 def embed_work(
     items: Iterable[WorkItem],
     *,
@@ -802,12 +821,17 @@ def embed_work(
       no encoder call;
     - an unreadable or stale spool is written again (``spools_rewritten``);
     - a ``CoverageError`` counts in ``docs_refused_coverage`` (named in ``refused_coverage``),
-      writes no spool and removes a stale one; it is written whole (doc_id, section, every
+      writes no spool and removes a stale one (``spools_removed``); it is written whole (doc_id, section, every
       lost line) to :data:`COVERAGE_REFUSALS_FILE` in ``spool_dir`` (``refused_coverage_file``;
       a write that fails is named in ``refusals_not_written`` and the run goes on);
     - any other error (a missing file, a sidecar that does not tile the Markdown, a path the
-      contract refuses, a Markdown whose bytes do not hash to the item's ``sha256``: its stale
-      spool is then removed) counts in ``docs_failed``, named in ``errors``; the run goes on.
+      contract refuses, a Markdown whose bytes do not hash to the item's ``sha256``) counts in
+      ``docs_failed``, named in ``errors``, and removes the filing's stale spool
+      (``spools_removed``); the run goes on.
+
+    Only a spool that did not match is ever removed: a kept one is skipped before any file of
+    the filing is read. A removal that fails (``OSError``) is named in the filing's entry and on
+    stderr, not counted, and the run goes on.
 
     An exception that ends the run carries the statistics so far
     (:func:`interrupted_stage_stats`).
@@ -871,8 +895,10 @@ def embed_work(
                             dim=embedder.dim)
             except CoverageError as exc:
                 stats.docs_refused_coverage += 1
-                stats.refused_coverage.append((item.doc_id, str(exc)))
-                path.unlink(missing_ok=True)  # a stale spool must not be loaded instead
+                message = str(exc)
+                if existed:   # a stale spool must not be loaded instead
+                    message += _remove_stale_spool(path, item.doc_id, stats)
+                stats.refused_coverage.append((item.doc_id, message))
                 try:   # a report only: failing to write it changes no count or outcome
                     _write_coverage_refusal(spool_dir, item.doc_id, exc, run_started_at)
                     stats.refused_coverage_file = str(spool_dir / COVERAGE_REFUSALS_FILE)
@@ -883,10 +909,11 @@ def embed_work(
                 progress(item, "refused-coverage")
                 continue
             except Exception as exc:  # noqa: BLE001 — isolate one bad filing
-                if isinstance(exc, MarkdownChangedError):
-                    path.unlink(missing_ok=True)  # a stale spool must not be loaded instead
+                message = f"{type(exc).__name__}: {exc}"
+                if existed:   # it did not match: a stale spool must not be loaded instead
+                    message += _remove_stale_spool(path, item.doc_id, stats)
                 stats.docs_failed += 1
-                stats.errors.append((item.doc_id, f"{type(exc).__name__}: {exc}"))
+                stats.errors.append((item.doc_id, message))
                 stats.bump(item.payload, failed=1)
                 progress(item, "error")
                 continue
@@ -948,6 +975,8 @@ def load_work(
 
     Per filing: already in ``ledger`` -> ``docs_skipped`` (its leftover spool removed unless
     ``keep_spool``); no spool -> ``docs_no_spool``; else ``guard()`` (the vault lock), then
+    the points' payload ``sha256`` checked against the item's when it names one (a
+    :class:`SpoolError` ``identity`` otherwise), then
     ``load_spool(expected={doc_id, model, model_revision, chunking, sparse_parameters})``, then
     ``ledger.mark(doc_id, chunks, payload={"source_code", "coverage", "chunking", "sparse"})``,
     then the spool is deleted unless ``keep_spool``. **Any exception before the mark means not
@@ -995,6 +1024,17 @@ def load_work(
                     raise SpoolError(path, "identity", "; ".join(
                         f"{key} is {meta.get(key)!r} in the spool, the collection records "
                         f"{expected[key]!r}" for key in wrong))
+                # The points must carry the work item's sha256 (the Markdown planned): a spool
+                # embedded before the filing was converted again would load the old text and
+                # be recorded done. A spool with no point carries no payload: it cannot be
+                # checked (loading it only removes the filing's points).
+                sha256 = item.payload.get("sha256")
+                stale = sorted({str(p.get("sha256")) for p in points.payloads
+                                if p.get("sha256") != sha256}) if sha256 is not None else []
+                if stale:
+                    raise SpoolError(path, "identity", (
+                        f"sha256 is {', '.join(stale)} in the spool's points, the work item "
+                        f"names {sha256} (converted again since embed? embed again)"))
                 if recorded is None:
                     record_identity(store, collection, target)
                     recorded = target

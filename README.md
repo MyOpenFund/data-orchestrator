@@ -424,7 +424,10 @@ the stages.
   `DATA_ORCHESTRATOR_REPORT_DOC_IDS`. A missing file, a sidecar that does not
   tile the Markdown or of another schema, or a Markdown whose bytes do not
   hash to the work item's `sha256` (converted again since plan: plan again)
-  fails that filing, named; the run goes on. Its report is
+  fails that filing, named; the run goes on. A filing that fails or is
+  refused by the gate has its earlier spool, which did not match, removed
+  (`spools_removed`, on stderr when not 0): `load` never picks up the spool
+  of an earlier Markdown for it. A spool that matched is never touched. Its report is
   appended to `<state dir>/runs.jsonl` (no vault). It also prints and
   reports (`bm25_terms`: `chunks`, `mean`, `median`, and the `avg_len` the
   spools were encoded with) the **BM25 term count of the chunks** of the
@@ -435,6 +438,10 @@ the stages.
   (`core.prepare_collection`: the hybrid layout and the company payload
   indexes), then per filing: already in `rag_ingestions` for the collection:
   skipped (its leftover spool removed); no spool: counted (`docs_no_spool`);
+  a spool whose points carry another `sha256` than the work item's (embedded
+  before the filing was converted again and planned again) is refused by name
+  (`SpoolError ... (identity): sha256 ...`), a failed filing (a spool with no
+  point carries no `sha256` and cannot be checked);
   else the spool is upserted (`rag_engine.spool.load_spool`), then the filing
   is recorded in `rag_ingestions` (chunk count; `embedding_version`
   `e5-prefixes-v1+chunking-v2+min_words=0+year_row_alone+Qdrant/bm25@<revision, 7 digits>`), then the
