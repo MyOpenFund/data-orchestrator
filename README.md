@@ -1439,8 +1439,14 @@ DATA_ORCHESTRATOR_IT_QDRANT=localhost:6533 DATA_ORCHESTRATOR_IT_MODEL_CACHE=~/mo
 Integration tests spin up throwaway containers via `docker run` (skipped
 automatically if Docker is unavailable and the variables above are unset): `postgres:16` and
 `qdrant/qdrant:v1.20.0`, the Qdrant version production runs, pinned by the
-`QDRANT_IMAGE` constant of `tests/integration/conftest.py` (change it when
-production is upgraded). They use a tiny embedding model
+`QDRANT_IMAGE_DEFAULT` constant of `tests/integration/conftest.py` (change it when
+production is upgraded). They are pulled from mirrors with the same digests, which
+anonymous CI runners can use without Docker Hub's pull limits:
+`public.ecr.aws/docker/library/postgres:16` (the AWS public mirror of the Docker
+Official Images) and `mirror.gcr.io/qdrant/qdrant:v1.20.0` (Google's Docker Hub
+mirror; Qdrant publishes on Docker Hub only). `DATA_ORCHESTRATOR_IT_POSTGRES_IMAGE`
+and `DATA_ORCHESTRATOR_IT_QDRANT_IMAGE` override them, e.g. `postgres:16` and
+`qdrant/qdrant:v1.20.0` to pull from Docker Hub. They use a tiny embedding model
 (`DATA_ORCHESTRATOR_EMBEDDING_MODEL=sentence-transformers/paraphrase-albert-small-v2`,
 `DATA_ORCHESTRATOR_EMBEDDING_DIM=768`, downloaded on first use) to keep CI
 fast. CI (`.github/workflows/tests.yml`) runs both suites on pushes to `main`

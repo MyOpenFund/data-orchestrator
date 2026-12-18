@@ -30,9 +30,18 @@ import pytest
 TINY_MODEL = "sentence-transformers/paraphrase-albert-small-v2"  # 768-d, small
 TINY_MODEL_DIM = "768"  # any model but the default must declare its dimension
 
-# The Qdrant the suite runs against: the version production runs, pinned so a
-# new server release cannot change what these tests say (README, "Testing").
-QDRANT_IMAGE = "qdrant/qdrant:v1.20.0"
+# The images the throwaway containers start, pulled from mirrors that anonymous
+# CI runners can use without Docker Hub's limits, same digests as on Docker Hub
+# (README, "Testing"): postgres:16 from the AWS public mirror of the Docker
+# Official Images, and qdrant/qdrant:v1.20.0 (the version production runs,
+# pinned so a new server release cannot change what these tests say) from
+# Google's Docker Hub mirror, as Qdrant publishes on Docker Hub only.
+# DATA_ORCHESTRATOR_IT_POSTGRES_IMAGE and DATA_ORCHESTRATOR_IT_QDRANT_IMAGE
+# override them, e.g. postgres:16 and qdrant/qdrant:v1.20.0 for Docker Hub.
+POSTGRES_IMAGE_DEFAULT = "public.ecr.aws/docker/library/postgres:16"
+QDRANT_IMAGE_DEFAULT = "mirror.gcr.io/qdrant/qdrant:v1.20.0"
+POSTGRES_IMAGE = (os.environ.get("DATA_ORCHESTRATOR_IT_POSTGRES_IMAGE") or "").strip() or POSTGRES_IMAGE_DEFAULT
+QDRANT_IMAGE = (os.environ.get("DATA_ORCHESTRATOR_IT_QDRANT_IMAGE") or "").strip() or QDRANT_IMAGE_DEFAULT
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -161,7 +170,7 @@ def pg_url():
     subprocess.run(
         ["docker", "run", "-d", "--rm", "--name", name,
          "-e", "POSTGRES_PASSWORD=it", "-e", "POSTGRES_USER=data_orchestrator",
-         "-e", "POSTGRES_DB=documents", "-p", "127.0.0.1:0:5432", "postgres:16"],
+         "-e", "POSTGRES_DB=documents", "-p", "127.0.0.1:0:5432", POSTGRES_IMAGE],
         check=True, capture_output=True, timeout=300,
     )
     try:
