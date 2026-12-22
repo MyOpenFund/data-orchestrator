@@ -470,6 +470,23 @@ def test_cli_drift_it_cannot_correct_exits_3(cli_env, capsys, ledger, seeded, ki
     assert "drift" in captured.err and kind in captured.err
 
 
+def test_a_document_recorded_empty_is_not_missing_in_qdrant(tmp_path):
+    # core records a document with no extractable text with chunk_count 0: no
+    # point by design, so no drift.
+    store = make_store()
+    conn = LedgerConn([vault_row("blank", ledger_chunk_count=0), vault_row("lost", ledger_chunk_count=3)])
+    stats, rows = run(conn, store, tmp_path)
+    assert stats.actions[sm.EMPTY] == 1 and stats.actions[sm.MISSING_IN_QDRANT] == 1
+    assert [r["doc_id"] for r in rows] == ["lost"]
+
+
+def test_cli_a_document_recorded_empty_exits_0(cli_env, capsys):
+    _store, conn = cli_env
+    conn.ledger = [vault_row("blank", ledger_chunk_count=0)]
+    assert cli.main(["sync-metadata", "--collection", COLLECTION]) == 0
+    assert "  empty              : 1" in capsys.readouterr().out
+
+
 def test_cli_no_drift_exits_0_even_with_corrections_to_make(cli_env, capsys):
     store, conn = cli_env
     seed(store, "gb-1")

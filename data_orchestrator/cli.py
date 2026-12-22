@@ -978,7 +978,8 @@ def _sync_metadata(args) -> int:
     in Qdrant with the vault and, with ``--write``, correct it
     (``data_orchestrator.sync_metadata``). No run report is written (like
     ``probe``): the CSV is the record of a run. Exit 0 when the run reached
-    its end, 1 on a fatal error (the vault, Qdrant, a refused key, the
+    its end, 3 when it reached its end and found drift it does not correct
+    (``missing-in-qdrant``, ``missing-in-vault``), 1 on a fatal error (the vault, Qdrant, a refused key, the
     collection lock held by an ingestion), 2 on a usage or configuration error.
     """
     from . import sync_metadata as sm
