@@ -350,6 +350,9 @@ def test_load_upserts_records_and_deletes_the_spools(env, capsys):
     (rep,) = env.reports
     assert rep["command"] == "load" and rep["totals"]["docs_new"] == 2
     assert any("pg_try_advisory_lock_shared" in sql for sql, _ in env.conn.executed)
+    from data_orchestrator.vault import INGESTION_LOCK_CLASS
+    assert [p for sql, p in env.conn.executed
+            if "pg_try_advisory_lock(" in sql] == [(INGESTION_LOCK_CLASS, "company-e5b-v2")]
 
 
 @pytest.mark.parametrize("command", ["load", "pipeline", "sync-metadata", "sync-metadata write"])
@@ -591,6 +594,9 @@ def test_the_pipeline_opens_a_new_vault_session_before_load(env, monkeypatch, ca
     assert len(sessions) == 2                       # plan + embed, then load
     locks = [sql for sql, _ in env.conn.executed if "pg_try_advisory_lock_shared" in sql]
     assert len(locks) == 2                          # the lock taken again on the new session
+    from data_orchestrator.vault import INGESTION_LOCK_CLASS
+    exclusive = [p for sql, p in env.conn.executed if "pg_try_advisory_lock(" in sql]
+    assert [p[0] for p in exclusive] == [INGESTION_LOCK_CLASS] * 2  # and the ingestion lock
     assert [r["command"] for r in env.reports] == ["plan", "embed", "load"]
     assert [m[0] for m in env.conn.ingestions] == ["d1", "d2"]
 

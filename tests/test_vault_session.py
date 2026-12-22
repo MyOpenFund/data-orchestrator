@@ -245,5 +245,63 @@ def test_every_vault_mode_ingestion_checks_the_lock_before_each_document(
     assert callable(seen["guard"])
     before = len(conn.executed)
     seen["guard"]()
-    (sql, params), = conn.executed[before:]
-    assert "FROM pg_locks" in sql and params[2] == "ShareLock"
+    checks = conn.executed[before:]
+    assert all("FROM pg_locks" in sql for sql, _ in checks)
+    assert [(p[0], p[2]) for _, p in checks] == [
+        (vault.COLLECTION_LOCK_CLASS, "ShareLock"), (vault.INGESTION_LOCK_CLASS, "ExclusiveLock")]
+    # Both locks were taken at the start: shared collection, exclusive ingestion.
+    taken = [(s, p) for s, p in conn.executed if "pg_try_advisory_lock" in s]
+    assert [("_shared" in s, p[0]) for s, p in taken] == [
+        (True, vault.COLLECTION_LOCK_CLASS), (False, vault.INGESTION_LOCK_CLASS)]
+
+
+# ---------------------------------------------------------------------------
+# Ingestion lock (12-03 review I1): two ingestions of one collection must not
+# run at once, while an ingestion and a sync-metadata dry run still may.
+# ---------------------------------------------------------------------------
+
+def test_an_ingestion_takes_the_shared_collection_lock_and_the_exclusive_ingestion_lock():
+    conn = _Conn(held=1)
+    vault.lock_ingestion(conn, "c", holder="vault ingestion")
+    (shared_sql, shared_params), (excl_sql, excl_params) = conn.executed
+    assert "pg_try_advisory_lock_shared" in shared_sql
+    assert shared_params == (vault.COLLECTION_LOCK_CLASS, "c")
+    assert "pg_try_advisory_lock(" in excl_sql and "shared" not in excl_sql
+    assert excl_params == (vault.INGESTION_LOCK_CLASS, "c")
+    assert vault.INGESTION_LOCK_CLASS != vault.COLLECTION_LOCK_CLASS
+
+
+def test_a_second_ingestion_of_the_collection_is_refused():
+    class OneFree(_BusyConn):
+        """The shared collection lock is free; the ingestion lock is held."""
+
+        def cursor(self):
+            cur = super().cursor()
+            conn = self
+
+            class C(type(cur)):
+                def fetchone(self):
+                    return ("lock_shared" in conn.executed[-1],)
+            return C()
+
+    import datetime as dt
+    conn = OneFree([(4242, "ExclusiveLock", "vault_orchestrator", "data-orchestrator@mac",
+                     "100.64.0.7", dt.datetime(2026, 12, 22, 1, 0, tzinfo=dt.timezone.utc))])
+    with pytest.raises(vault.CollectionBusyError) as exc:
+        vault.lock_ingestion(conn, "c", holder="load")
+    msg = str(exc.value)
+    assert msg.startswith("load: another ingestion holds collection 'c'")
+    assert f"vault advisory lock {vault.INGESTION_LOCK_CLASS}" in msg
+    assert "pid 4242" in msg and "SELECT pg_terminate_backend(4242)" in msg
+    holders_sql = [s for s in conn.executed if "pg_stat_activity" in s][0]
+    assert "l.classid = %s" in holders_sql
+
+
+def test_the_ingestion_lock_check_needs_both_locks():
+    conn = _Conn(held=1)
+    vault.check_ingestion_lock(conn, "c", holder="load")
+    modes = [(params[0], params[2]) for _sql, params in conn.executed]
+    assert modes == [(vault.COLLECTION_LOCK_CLASS, "ShareLock"),
+                     (vault.INGESTION_LOCK_CLASS, "ExclusiveLock")]
+    with pytest.raises(vault.VaultSessionLost, match="no longer holds"):
+        vault.check_ingestion_lock(_Conn(held=0), "c", holder="load")

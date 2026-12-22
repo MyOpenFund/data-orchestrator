@@ -327,9 +327,9 @@ def _print_interrupted_summary(stats: IngestStats | None, elapsed: float | None 
 
 def _lock_guard(vault_mod, conn, collection: str, holder: str):
     """``run_ingest``'s guard: before each document, the run's vault session
-    must be alive and still hold the shared collection lock."""
+    must be alive and still hold the locks of ``vault.lock_ingestion``."""
     def guard():
-        vault_mod.check_collection_lock(conn, collection, exclusive=False, holder=holder)
+        vault_mod.check_ingestion_lock(conn, collection, holder=holder)
     return guard
 
 
@@ -867,11 +867,11 @@ def main(argv: list[str] | None = None) -> int:
             # Vault mode, with or without the resume ledger: the run writes
             # the points of documents a sync-metadata run may be correcting
             # (--no-resume rewrites the payloads of ingested documents), so it
-            # never runs alongside one (shared: ingestions do not exclude
-            # each other). The connection is also the one of the run report.
+            # never runs alongside one, nor alongside another ingestion of the
+            # collection (vault.lock_ingestion). The connection is also the
+            # one of the run report.
             vault_conn = vault_mod.connect()
-            vault_mod.lock_collection(vault_conn, collection, exclusive=False,
-                                      holder=f"{args.source} ingestion")
+            vault_mod.lock_ingestion(vault_conn, collection, holder=f"{args.source} ingestion")
             # Before any Qdrant write: a vault before the documents contract
             # has no key (corpus, doc_id, collection) for the ledger.
             vault_mod.require_contract_schema(vault_conn)
@@ -1257,9 +1257,9 @@ def _run_vault_source(args, collection: str) -> int:
     bad_paths: list[str] = []  # rows skipped for their local_path (routing.BadLocalPath)
     try:
         conn = vault_mod.connect()
-        # Never alongside a sync-metadata run of this collection (shared:
-        # ingestions do not exclude each other).
-        vault_mod.lock_collection(conn, collection, exclusive=False, holder="vault ingestion")
+        # Never alongside a sync-metadata --write run or another ingestion of
+        # this collection (vault.lock_ingestion).
+        vault_mod.lock_ingestion(conn, collection, holder="vault ingestion")
         vault_mod.require_contract_schema(conn)  # before any Qdrant write
         # --no-resume is rejected for this source before we ever get here
         # (main()), so the ledger — and therefore the anti-join's resume
@@ -1902,7 +1902,7 @@ def _run_load(args, route, collection: str) -> int:
     t0 = time.time()
     try:
         conn = vault_mod.connect()
-        vault_mod.lock_collection(conn, collection, exclusive=False, holder="load")
+        vault_mod.lock_ingestion(conn, collection, holder="load")
         vault_mod.require_contract_schema(conn)
         store = _stage_store(settings)
         _print_qdrant_target(getattr(store, "host", None), getattr(store, "port", None))
@@ -1993,7 +1993,7 @@ def _run_pipeline(args, route, collection: str) -> int:
 
     def reconnect():
         """A new vault session for load: the first may not outlive hours of embedding (a Mac
-        asleep, the tailnet down). The shared lock is taken again on it."""
+        asleep, the tailnet down). Both locks of vault.lock_ingestion are taken again on it."""
         old = session["conn"]
         session["conn"] = None
         try:
@@ -2001,14 +2001,14 @@ def _run_pipeline(args, route, collection: str) -> int:
         except Exception:  # noqa: BLE001 — the old session may already be gone
             pass
         conn = session["conn"] = vault_mod.connect()
-        vault_mod.lock_collection(conn, collection, exclusive=False, holder="vault pipeline")
+        vault_mod.lock_ingestion(conn, collection, holder="vault pipeline")
         vault_mod.require_contract_schema(conn)
         return (_load_ledger(vault_mod, conn, args, collection, identity),
                 _lock_guard(vault_mod, conn, collection, "vault pipeline"))
 
     try:
         conn = session["conn"] = vault_mod.connect()
-        vault_mod.lock_collection(conn, collection, exclusive=False, holder="vault pipeline")
+        vault_mod.lock_ingestion(conn, collection, holder="vault pipeline")
         vault_mod.require_contract_schema(conn)
         ledger = _load_ledger(vault_mod, conn, args, collection, identity)
         store = _stage_store(settings)

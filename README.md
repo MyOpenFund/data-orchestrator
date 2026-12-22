@@ -1174,9 +1174,9 @@ then writes, and a batch of an ingestion that started before the correction
 writes whole payloads with the old metadata. The two now exclude each other
 through a Postgres advisory lock on the collection, taken by the run's vault
 connection and released when it closes (or the process dies): an ingestion
-holds it shared (ingestions do not exclude each other: the `vault` source,
-and `cb_corpus` in vault mode, with or without `--no-resume`),
-`sync-metadata --write` holds it exclusive. A dry run holds it shared: it
+holds it shared (the `vault` source, `cb_corpus` in vault mode with or
+without `--no-resume`, `load`, `vault --pipeline`), `sync-metadata --write`
+holds it exclusive. A dry run holds it shared: it
 only reads, so it neither stops an ingestion from starting nor waits for one
 (a nightly ingestion is never lost to a dry run), but it does not run beside
 a `--write`. A dry run made while an ingestion writes may report, for the
@@ -1192,6 +1192,16 @@ the application of another role's session but not its client nor its start,
 and the message says so. **The lock only knows runs of this version**: an
 ingestion started by an older checkout (another machine), or a disk-source
 run with `--no-vault`, takes no lock; check that none runs before `--write`.
+
+**One ingestion of a collection at a time.** Every run that writes points
+(the four above) also takes a second advisory lock on the collection,
+exclusive (class 7469), on the same session: two overlapping runs (two cron
+runs, a manual run beside the nightly one) would otherwise embed the same
+backlog twice. The second stops before any work with `error: fatal:
+CollectionBusyError: <run>: another ingestion holds collection '<name>' (vault
+advisory lock 7469; held by pid …)` and exit 1. A `sync-metadata` dry run is
+not affected. A stale one is cleared as below; its holders: the same query
+with `l.classid = 7469`.
 
 **A stale lock.** A run whose machine went to sleep or lost its network
 stops (see below), but the server does not know: it keeps that session, and

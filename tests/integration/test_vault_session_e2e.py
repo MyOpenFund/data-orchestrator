@@ -187,3 +187,51 @@ def test_the_lock_check_compares_the_mode(clean_pg):
             vault.check_collection_lock(conn, "zz-other", exclusive=False, holder="t")
     finally:
         conn.close()
+
+
+def test_two_ingestions_of_one_collection_exclude_each_other(clean_pg):
+    """12-03 review I1: the second ingestion of a collection is refused, while
+    a sync-metadata dry run (the shared collection lock alone) still runs beside one."""
+    from data_orchestrator import vault
+
+    first, second = psycopg2.connect(clean_pg), psycopg2.connect(clean_pg)
+    try:
+        vault.lock_ingestion(first, "zz-ing", holder="vault ingestion")
+        vault.check_ingestion_lock(first, "zz-ing", holder="vault ingestion")
+        with pytest.raises(vault.CollectionBusyError,
+                           match=r"load: another ingestion holds collection 'zz-ing' "
+                                 r"\(vault advisory lock 7469; held by pid \d+ \(ExclusiveLock"):
+            vault.lock_ingestion(second, "zz-ing", holder="load")
+        vault.lock_collection(second, "zz-ing", exclusive=False, holder="sync-metadata")
+        vault.lock_ingestion(second, "zz-other", holder="load")  # another collection: free
+    finally:
+        first.close()
+        second.close()
+    third = psycopg2.connect(clean_pg)
+    try:
+        vault.lock_ingestion(third, "zz-ing", holder="load")  # released with the session
+    finally:
+        third.close()
+
+
+def test_an_ingestion_beside_another_stops_before_any_write(
+        clean_state, qdrant_addr, tmp_path, monkeypatch, capsys):
+    from data_orchestrator.vault import INGESTION_LOCK_CLASS
+
+    pg = clean_state
+    root = _corpus(tmp_path)
+    _seed_vault(pg)
+    _env(monkeypatch, pg, qdrant_addr, root, tmp_path)
+    coll = collection_name("central-bank")
+    holder = psycopg2.connect(pg)
+    try:
+        with holder.cursor() as cur:  # another ingestion running
+            cur.execute("SELECT pg_advisory_lock(%s, hashtext(%s))", (INGESTION_LOCK_CLASS, coll))
+        for argv in (["vault"], ["cb_corpus"], ["cb_corpus", "--no-resume"]):
+            assert cli.main([*argv, "--corpus", "central-bank"]) == 1
+            assert "another ingestion holds collection" in capsys.readouterr().err
+        assert _ingested_doc_ids(qdrant_addr, coll) == set()
+    finally:
+        holder.close()
+    assert cli.main(["vault", "--corpus", "central-bank"]) == 0
+    assert len(_ingested_doc_ids(qdrant_addr, coll)) == N_DOCS
