@@ -405,6 +405,7 @@ def run_ingest(
     store: QdrantStore | None = None,
     embedder: object | None = None,
     on_target: Optional[Callable[[object, object], None]] = None,
+    check_store: Optional[Callable[[QdrantStore], None]] = None,
     settings: Settings | None = None,
     guard: Optional[Callable[[], None]] = None,
     layout: CollectionLayout | None = None,
@@ -447,7 +448,10 @@ def run_ingest(
     ``on_target(host, port)`` is called once, right after the store is
     constructed and before any collection work, with the store's ``host`` and
     ``port`` attributes (``None`` when it has none): the Qdrant the run really
-    writes to.
+    writes to. ``check_store(store)`` is called right after it, before the
+    embedder is loaded and the collection created: an exception it raises
+    ends the run there (the CLI's vault source checks that this Qdrant is the
+    one the ledger is about, ``vault.require_ledger_points``).
 
     ``layout`` is the collection's (the corpus route's,
     ``routing.CorpusRoute.layout``). This per-document path writes one
@@ -471,6 +475,8 @@ def run_ingest(
         store = build_store(settings)
     if on_target is not None:
         on_target(getattr(store, "host", None), getattr(store, "port", None))
+    if check_store is not None:
+        check_store(store)
     if embedder is None:
         embedder = build_embedder(settings)
     try:

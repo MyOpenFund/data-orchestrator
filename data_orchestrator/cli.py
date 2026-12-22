@@ -1184,6 +1184,7 @@ def _run_vault_source(args, collection: str) -> int:
             items, collection=collection, ledger=ledger, ocr=args.ocr,
             limit=args.limit, on_progress=_make_progress(args.progress_every),
             on_target=_print_qdrant_target, settings=args.engine_settings,
+            check_store=lambda store: vault_mod.require_ledger_points(conn, store, collection),
             guard=_lock_guard(vault_mod, conn, collection, "vault ingestion"),
             layout=_route_layout(args.corpus),
         )
@@ -1800,6 +1801,7 @@ def _run_load(args, route, collection: str) -> int:
         vault_mod.require_contract_schema(conn)
         store = _stage_store(settings)
         _print_qdrant_target(getattr(store, "host", None), getattr(store, "port", None))
+        vault_mod.require_ledger_points(conn, store, collection)
         # The ledger records what the vectors are: the collection's identity once it holds
         # points (the spools must match it), not this host's settings.
         ledger = _load_ledger(vault_mod, conn, args, collection,
@@ -1906,6 +1908,7 @@ def _run_pipeline(args, route, collection: str) -> int:
         ledger = _load_ledger(vault_mod, conn, args, collection, identity)
         store = _stage_store(settings)
         _print_qdrant_target(getattr(store, "host", None), getattr(store, "port", None))
+        vault_mod.require_ledger_points(conn, store, collection)
         stages.check_identity(store, collection, identity)  # before the model is loaded
         embedder, sparse, tokenizer = _embed_tools(settings)
         print(f"→ pipeline: corpus '{args.corpus}' into '{collection}' (work {work_path}, "

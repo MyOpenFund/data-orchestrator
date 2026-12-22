@@ -712,6 +712,25 @@ either: the document is not recorded, and the next run writes it again. A `recon
 (drift audit + soft-deleted cleanup) is a specified future addition, not
 built here.
 
+`rag_ingestions` names a collection, not the Qdrant that holds it. So before
+their first write the `vault` source, `load` and `--pipeline` compare the two:
+when the ledger records documents with points in the collection and this Qdrant
+holds no point of it (`QDRANT_HOST` names another instance, a volume was lost),
+the run stops with exit 1 (`MissingPointsError`) and writes nothing. Going on
+would write the new documents there and record them as done, and the right
+Qdrant would never be offered them. A collection the ledger does not know (a
+first run) or knows only by empty documents (`chunk_count` 0) passes;
+`--count-only` and `plan` never ask Qdrant. **To build a lost or dropped
+collection again**, delete its ledger rows first, then run the ingestion:
+
+```sql
+DELETE FROM rag_ingestions WHERE collection = '<collection>';
+```
+
+The check sees an absent or empty collection only: an older copy that holds some
+points passes, and `sync-metadata` lists what it lacks (`missing-in-qdrant`).
+The `cb_corpus` disk source is not checked.
+
 ## Run reports and exit codes
 
 Every ingest run (`vault`, `cb_corpus`) and every company stage (`plan`,
@@ -749,7 +768,9 @@ error (exit 1 or 2, before any work). Exit codes are honest:
   below) count as failed in (a) and (b), so a run where they pass the ratio is
   at least `degraded`;
 - `1` **failed**: a fatal error (e.g. Qdrant unreachable; a refused API key,
-  at setup or in the middle of a run; an embedding model whose dimension is
+  at setup or in the middle of a run; a Qdrant that holds no point of a
+  collection the ledger records documents in, [above](#the-write-protocol); an
+  embedding model whose dimension is
   not the declared one; a collection that is not a single unnamed vector of
   the model's dimension with cosine distance — another dimension, another
   distance, named vectors: refused before any document, whether it

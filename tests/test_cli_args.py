@@ -351,6 +351,9 @@ class _DispatchCursor:
             self._rows = []                        # vault.lock_holders: none visible
         elif "FROM pg_locks" in sql:
             self._rows = [(1,)]                    # vault.check_collection_lock: still held
+        elif "count(*) FROM rag_ingestions" in sql:
+            assert params == (self._conn.recorded_in,) or not self._conn.recorded
+            self._rows = [(self._conn.recorded,)]  # vault.require_ledger_points
         elif "FROM rag_ingestions WHERE collection" in sql:
             self._rows = []                       # resume ledger: nothing done yet
         elif "GROUP BY d.source_code" in sql:
@@ -391,6 +394,8 @@ class _DispatchConn:
         self.rollbacks = 0
         self.closed = False
         self.lock_free = True         # the collection lock is not held by a sync-metadata run
+        self.recorded = 0             # documents recorded with points in ``recorded_in``
+        self.recorded_in = None
 
     def cursor(self):
         return _DispatchCursor(self)
@@ -847,6 +852,48 @@ def test_an_absent_host_reads_as_the_default(tmp_path, monkeypatch, capsys):
     _fake_engine(monkeypatch, host="", port=6433)
     assert _cb_run(tmp_path, monkeypatch) == 0
     assert "Qdrant: localhost:6433 (api key: unset)" in capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize("exists", [False, True], ids=["no-collection", "empty-collection"])
+def test_a_vault_run_into_a_qdrant_without_the_recorded_points_stops(monkeypatch, tmp_path,
+                                                                     capsys, exists):
+    """QDRANT_HOST names another instance, or the volume was lost: before anything is
+    created, embedded or recorded."""
+    import data_orchestrator.core as core
+    from tests.test_core_engine import FakeStore
+
+    pdf = tmp_path / "raw" / "d1.md"
+    pdf.parent.mkdir()
+    pdf.write_text("# T\n\n" + "A paragraph about policy rates. " * 30, encoding="utf-8")
+    conn, reports = _fake_vault(monkeypatch, tmp_path, [],
+                                selection_rows=[("d1", "raw/d1.md")])
+    conn.recorded, conn.recorded_in = 3, "central-bank-e5b-v1"
+    monkeypatch.setattr(cli, "run_ingest", core.run_ingest)  # the real loop
+    log = []
+    store = FakeStore(log)
+    if exists:
+        store.client.sizes["central-bank-e5b-v1"] = 8
+    before = dict(store.client.sizes)
+    _fake_engine(monkeypatch, host="qdrant.lan", port=6433, store=store)
+    monkeypatch.setattr(core, "build_embedder", lambda s: pytest.fail("model loaded"))
+    assert cli.main(["vault"]) == 1
+    err = capsys.readouterr().err
+    assert "error: fatal: MissingPointsError" in err
+    assert "3 document(s)" in err and "qdrant.lan:6433" in err and "QDRANT_HOST" in err
+    assert store.client.sizes == before and store.ensured == [] and log == []
+    assert conn.ingestions == []
+    (rep,) = reports
+    assert (rep["outcome"], rep["exit_code"], rep["totals"]["docs_new"]) == ("failed", 1, 0)
+    assert "nothing was written" in rep["fatal"]     # the whole message fits the report
+
+
+def test_count_only_does_not_ask_qdrant_for_the_recorded_points(monkeypatch, tmp_path):
+    import data_orchestrator.core as core
+
+    conn, _reports = _fake_vault(monkeypatch, tmp_path, [])
+    conn.recorded, conn.recorded_in = 3, "central-bank-e5b-v1"
+    monkeypatch.setattr(core, "build_store", lambda s: pytest.fail("store built"))
+    assert cli.main(["vault", "--count-only"]) == 0
 
 
 def test_vault_run_prints_the_qdrant_target_before_ingesting(monkeypatch, tmp_path, capsys):

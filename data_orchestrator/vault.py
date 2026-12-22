@@ -12,6 +12,7 @@ import json
 import os
 
 import psycopg2
+from rag_engine.store import QdrantAuthError
 
 from .config import load_dotenv
 from .core import FatalRunError
@@ -291,6 +292,53 @@ class VaultLedger:
             self._conn.rollback()
             raise
         self._done.add(doc_id)
+
+
+# ---------------------------------------------------------------------------
+# The ledger names a collection, not the Qdrant that holds it
+# ---------------------------------------------------------------------------
+#: The documents of every corpus recorded in a collection with at least one point (an empty
+#: document is recorded with ``chunk_count`` 0: it says nothing of what Qdrant holds).
+RECORDED_WITH_POINTS_SQL = ("SELECT count(*) FROM rag_ingestions "
+                            "WHERE collection = %s AND chunk_count > 0")
+
+
+class MissingPointsError(FatalRunError):
+    """``rag_ingestions`` records documents with points in a collection of which this Qdrant
+    holds no point: another instance, or a lost volume. Nothing is written."""
+
+
+def require_ledger_points(conn, store, collection: str) -> None:
+    """Raise :class:`MissingPointsError` when the ledger records documents with points in
+    ``collection`` and the Qdrant of ``store`` holds none of its points. Called before the
+    first write: a run there would create the collection, skip what the ledger records and
+    record the new documents, which the right Qdrant would then never be offered. A
+    collection with no such record (a first run) passes, without a request to Qdrant."""
+    with conn.cursor() as cur:
+        cur.execute(RECORDED_WITH_POINTS_SQL, (collection,))
+        (recorded,) = cur.fetchone()
+    conn.rollback()
+    if not recorded or _holds_points(store, collection):
+        return
+    raise MissingPointsError(
+        f"rag_ingestions records {recorded} document(s) with points in collection "
+        f"{collection!r}, and the Qdrant at {getattr(store, 'host', None)}:"
+        f"{getattr(store, 'port', None)} holds no point of it: check QDRANT_HOST and "
+        "QDRANT_PORT. To build a lost collection again, delete its rag_ingestions rows first "
+        "(README, 'The write protocol'); nothing was written")
+
+
+def _holds_points(store, collection: str) -> bool:
+    """Whether ``collection`` exists and holds a point. A failure to answer is raised (a
+    refused key as the engine's ``QdrantAuthError``), never read as an absent collection."""
+    try:
+        return store.count(collection) > 0
+    except QdrantAuthError:
+        raise
+    except Exception:  # noqa: BLE001 — a missing collection is an error of count
+        if store.client.collection_exists(collection):
+            raise
+        return False
 
 
 # ---------------------------------------------------------------------------

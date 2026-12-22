@@ -279,3 +279,77 @@ class _NoQdrant:
 
     def __getattr__(self, name):
         pytest.fail(f"Qdrant touched: {name}")
+
+
+# ---------------------------------------------------------------------------
+# require_ledger_points: the ledger and this Qdrant are of the same collection
+# ---------------------------------------------------------------------------
+class _CountConn(FakeConn):
+    """Answers the count of the documents recorded with points."""
+
+    def __init__(self, recorded):
+        super().__init__()
+        self.recorded = recorded
+
+    def cursor(self):
+        cursor = FakeCursor(self)
+        cursor.fetchone = lambda: (self.recorded,)
+        return cursor
+
+
+class _CountStore:
+    """A store whose ``count`` answers ``points``, or raises it; the collection ``exists``."""
+
+    host, port = "qdrant.lan", 6433
+
+    def __init__(self, points, exists=True):
+        self.points, self.exists, self.client = points, exists, self
+
+    def count(self, collection):
+        if isinstance(self.points, Exception):
+            raise self.points
+        return self.points
+
+    def collection_exists(self, collection):
+        if isinstance(self.exists, Exception):
+            raise self.exists
+        return self.exists
+
+
+def test_a_ledger_without_a_document_with_points_asks_qdrant_nothing():
+    """A first run, or earlier runs that found only empty documents (chunk_count 0: a scanned
+    PDF without OCR): an absent or empty collection is what is expected."""
+    from data_orchestrator.vault import require_ledger_points
+
+    conn = _CountConn(0)
+    require_ledger_points(conn, _CountStore(AssertionError("asked")), "c")
+    (sql, params), = conn.executed
+    assert "chunk_count > 0" in sql and "collection = %s" in sql and params == ("c",)
+    assert conn.rollbacks == 1                       # no transaction left open
+
+
+def test_recorded_documents_need_a_point_in_this_qdrant():
+    from data_orchestrator.core import FatalRunError
+    from data_orchestrator.vault import MissingPointsError, require_ledger_points
+
+    require_ledger_points(_CountConn(3), _CountStore(1), "c")
+    for store in (_CountStore(0), _CountStore(RuntimeError("404 Not found"), exists=False)):
+        with pytest.raises(MissingPointsError, match=r"3 document\(s\).*qdrant\.lan:6433"):
+            require_ledger_points(_CountConn(3), store, "c")
+    assert issubclass(MissingPointsError, FatalRunError)
+
+
+def test_a_qdrant_that_does_not_answer_is_not_read_as_empty():
+    """The engine's refused-key error keeps its message; any other failure is raised as it is."""
+    from rag_engine.store import QdrantAuthError
+
+    from data_orchestrator.vault import require_ledger_points
+
+    refused = QdrantAuthError("Qdrant refused the request (HTTP 401): check QDRANT_API_KEY")
+    with pytest.raises(QdrantAuthError, match="check QDRANT_API_KEY"):
+        require_ledger_points(_CountConn(3), _CountStore(refused, exists=False), "c")
+    with pytest.raises(ConnectionError):
+        require_ledger_points(_CountConn(3), _CountStore(
+            ConnectionError("down"), exists=ConnectionError("down")), "c")
+    with pytest.raises(TimeoutError):
+        require_ledger_points(_CountConn(3), _CountStore(TimeoutError("slow")), "c")

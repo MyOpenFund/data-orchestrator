@@ -430,6 +430,46 @@ def test_load_takes_a_work_list_that_names_no_collection_and_says_so(env, capsys
     assert {p.payload["doc_id"] for p in _points(env.store)} == {"d1", "d2"}
 
 
+def _another_qdrant(env, monkeypatch):
+    """The ledger holds the two filings; the store of the run is another, empty Qdrant."""
+    env.conn.recorded, env.conn.recorded_in = 2, "company-e5b-v2"
+    other = QdrantStore.local(env.tmp / "other-qdrant")
+    monkeypatch.setattr(core, "build_store", lambda settings: other)
+    return other
+
+
+def test_load_into_a_qdrant_without_the_recorded_points_stops(env, monkeypatch, capsys):
+    """The filings of the ledger would be skipped and their spools deleted, the others written
+    into the wrong Qdrant and recorded as done."""
+    _plan(env)
+    _embed(env)
+    other = _another_qdrant(env, monkeypatch)
+    rc = cli.main(["load", "--work", str(env.work), "--spool", str(env.spool)])
+    assert rc == 1 and "MissingPointsError" in capsys.readouterr().err
+    assert other.client.get_collections().collections == []
+    assert env.conn.ingestions == [] and len(list(env.spool.iterdir())) == 2
+    assert [(r["command"], r["outcome"]) for r in env.reports] == [("load", "failed")]
+
+
+def test_the_pipeline_into_a_qdrant_without_the_recorded_points_stops(env, monkeypatch, capsys):
+    other = _another_qdrant(env, monkeypatch)
+    assert cli.main(["vault", "--corpus", "company", "--pipeline"]) == 1
+    assert "MissingPointsError" in capsys.readouterr().err
+    assert env.built == []                                      # before the model is loaded
+    assert other.client.get_collections().collections == [] and env.conn.ingestions == []
+
+
+def test_a_second_load_finds_the_points_of_the_first(env):
+    _plan(env)
+    _embed(env)
+    first = env.tmp / "first.jsonl"
+    stages.write_work(first, stages.read_work(env.work)[:1])
+    assert cli.main(["load", "--work", str(first), "--spool", str(env.spool)]) == 0
+    env.conn.recorded, env.conn.recorded_in = 1, "company-e5b-v2"
+    assert cli.main(["load", "--work", str(env.work), "--spool", str(env.spool)]) == 0
+    assert {p.payload["doc_id"] for p in _points(env.store)} == {"d1", "d2"}
+
+
 def test_load_reports_a_spool_it_could_not_delete(env, monkeypatch, capsys):
     from pathlib import Path
 
