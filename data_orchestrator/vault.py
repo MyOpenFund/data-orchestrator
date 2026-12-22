@@ -446,7 +446,7 @@ def lock_collection(conn, collection: str, *, exclusive: bool, holder: str,
 
 
 #: Seconds :func:`lock_ingestion` waits for the run's own previous session to
-#: end once it asked the server to end it (``previous_pid``).
+#: end once it asked the server to end it (``lock_ingestion``'s ``previous_session``).
 TAKEOVER_WAIT_ENV = "DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S"
 DEFAULT_TAKEOVER_WAIT_S = 10
 
@@ -467,70 +467,87 @@ def takeover_wait_s(environ=None) -> float:
     return value
 
 
-def backend_pid(conn) -> int:
-    """The server process id of ``conn``'s session (``pg_backend_pid()``)."""
+def session_identity(conn) -> tuple:
+    """``(pid, backend_start)`` of ``conn``'s server session: the pid alone may
+    be given to another session once this one is gone."""
     with conn.cursor() as cur:
-        cur.execute("SELECT pg_backend_pid()")
-        (pid,) = cur.fetchone()
+        cur.execute("SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()")
+        (pid, started) = cur.fetchone()
     conn.rollback()
-    return pid
+    return (pid, started)
 
 
-_ENDED_SQL = "SELECT count(*) FROM pg_stat_activity WHERE pid = %s"
+_TERMINATE_SQL = ("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                  "WHERE pid = %s AND backend_start = %s")
+_ALIVE_SQL = "SELECT count(*) FROM pg_stat_activity WHERE pid = %s AND backend_start = %s"
 
 
-def _end_previous_session(conn, pid: int, *, holder: str, collection: str) -> None:
-    """Ask the server to end session ``pid`` and wait, at most
-    :func:`takeover_wait_s` seconds, until it is gone. Raise
-    :class:`CollectionBusyError` if the server refuses or the session stays."""
+def _end_previous_session(conn, previous: tuple, *, holder: str, collection: str) -> None:
+    """Ask the server to end session ``previous`` (``(pid, backend_start)``) and
+    wait, at most :func:`takeover_wait_s` seconds, until it is gone. A session
+    already gone is fine; a refusal (another role's session) or a session that
+    stays raises :class:`CollectionBusyError`."""
     import time
 
-    with conn.cursor() as cur:
-        cur.execute("SELECT pg_terminate_backend(%s)", (pid,))
-        (ended,) = cur.fetchone()
-    conn.rollback()
-    deadline = time.monotonic() + takeover_wait_s()
-    while ended:
+    pid = previous[0]
+    wait = takeover_wait_s()
+
+    def refusal(why: str) -> CollectionBusyError:
+        return CollectionBusyError(
+            f"{holder}: this run's previous vault session (pid {pid}) still holds collection "
+            f"{collection!r} (vault advisory lock {INGESTION_LOCK_CLASS}) and could not be "
+            f"ended ({why}); end it with the vault's admin role, SELECT "
+            f"pg_terminate_backend({pid});, then run load on the kept spools")
+
+    try:
         with conn.cursor() as cur:
-            cur.execute(_ENDED_SQL, (pid,))
+            cur.execute(_TERMINATE_SQL, previous)
+            row = cur.fetchone()
+        conn.rollback()
+    except psycopg2.Error as exc:
+        conn.rollback()
+        raise refusal(f"the server refused: {type(exc).__name__}: {str(exc).strip()}") from exc
+    if row is None or not row[0]:
+        return  # already gone between the holders query and now: its lock is free
+    deadline = time.monotonic() + wait
+    while True:
+        with conn.cursor() as cur:
+            cur.execute(_ALIVE_SQL, previous)
             (alive,) = cur.fetchone()
         conn.rollback()
         if not alive:
             return
         if time.monotonic() >= deadline:
-            break
+            raise refusal(f"it did not end within {wait:g} s")
         time.sleep(0.1)
-    raise CollectionBusyError(
-        f"{holder}: this run's previous vault session (pid {pid}) still holds collection "
-        f"{collection!r} (vault advisory lock {INGESTION_LOCK_CLASS}) and could not be ended "
-        f"({'it did not end within ' + str(takeover_wait_s()) + ' s' if ended else 'the server refused'}); "
-        f"end it with the vault's admin role, SELECT pg_terminate_backend({pid});, then run "
-        "load on the kept spools")
 
 
 def lock_ingestion(conn, collection: str, *, holder: str,
-                   previous_pid: int | None = None) -> None:
+                   previous_session: tuple | None = None) -> None:
     """Take, on ``conn``, what a run writing points of ``collection`` holds:
     the collection lock SHARED (no sync-metadata --write beside it), then the
     ingestion lock EXCLUSIVE (no second ingestion of the collection), without
     waiting; :class:`CollectionBusyError` names the run holding either. Both
     are session locks, released when ``conn`` closes.
 
-    ``previous_pid``: the session this run held them on before it lost it (a
-    Mac asleep, a dropped link: the server keeps a dead session, and its locks,
-    until its own keepalive ends it). When that session is the one holding the
-    ingestion lock, it is ended (``pg_terminate_backend``, allowed for the
-    same role) and the lock taken; another holder is refused as usual."""
+    ``previous_session``: ``(pid, backend_start)`` (:func:`session_identity`)
+    of the session this run held them on before it lost it (a Mac asleep, a
+    dropped link: the server keeps a dead session, and its locks, until its own
+    keepalive ends it). When that very session (pid and start, so never a later
+    session given the same pid) holds the ingestion lock, it is ended
+    (``pg_terminate_backend``, allowed for the same role) and the lock taken;
+    any other holder is refused as usual."""
     lock_collection(conn, collection, exclusive=False, holder=holder)
     try:
         lock_collection(conn, collection, exclusive=True, holder=holder,
                         lock_class=INGESTION_LOCK_CLASS, other="another ingestion")
         return
     except CollectionBusyError:
-        if previous_pid is None or previous_pid not in [
-                row[0] for row in lock_holders(conn, collection, INGESTION_LOCK_CLASS)]:
+        if previous_session is None or not any(
+                (row[0], row[5]) == tuple(previous_session)
+                for row in lock_holders(conn, collection, INGESTION_LOCK_CLASS)):
             raise
-    _end_previous_session(conn, previous_pid, holder=holder, collection=collection)
+    _end_previous_session(conn, tuple(previous_session), holder=holder, collection=collection)
     lock_collection(conn, collection, exclusive=True, holder=holder,
                     lock_class=INGESTION_LOCK_CLASS, other="another ingestion")
 

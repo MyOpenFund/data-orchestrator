@@ -308,10 +308,10 @@ def test_the_ingestion_lock_check_needs_both_locks():
 
 
 class _TakeoverConn:
-    """The ingestion lock is held by ``holder_pid`` until it is terminated."""
+    """The ingestion lock is held by session ``holder`` (pid, start) until it is ended."""
 
-    def __init__(self, holder_pid, terminates=True, ends=True):
-        self.holder_pid, self.terminates, self.ends = holder_pid, terminates, ends
+    def __init__(self, holder, terminate="ends", ends=True):
+        self.holder, self.terminate, self.ends = holder, terminate, ends
         self.terminated, self.executed = False, []
 
     def cursor(self):
@@ -327,22 +327,26 @@ class _TakeoverConn:
             def execute(self, sql, params=None):
                 self.sql = " ".join(sql.split())
                 conn.executed.append((self.sql, params))
-                if "pg_terminate_backend" in self.sql and conn.terminates:
-                    conn.terminated = True
+                if "pg_terminate_backend" in self.sql:
+                    if conn.terminate == "refused":
+                        raise psycopg2.errors.InsufficientPrivilege(
+                            "permission denied to terminate process")
+                    conn.terminated = conn.terminate == "ends"
 
             def fetchone(self):
                 if "pg_try_advisory_lock_shared" in self.sql:
                     return (True,)
                 if "pg_try_advisory_lock(" in self.sql:
-                    return (conn.terminated and conn.ends,)
+                    return ((conn.terminated and conn.ends) or conn.terminate == "gone",)
                 if "pg_terminate_backend" in self.sql:
-                    return (conn.terminates,)
-                if "FROM pg_stat_activity WHERE pid" in self.sql:
+                    return None if conn.terminate == "gone" else (True,)
+                if "count(*) FROM pg_stat_activity" in self.sql:
                     return (0 if conn.terminated and conn.ends else 1,)
                 return None
 
             def fetchall(self):
-                return [(conn.holder_pid, "ExclusiveLock", None, None, None, None)]
+                pid, start = conn.holder
+                return [(pid, "ExclusiveLock", None, None, None, start)]
 
         return C()
 
@@ -353,28 +357,44 @@ class _TakeoverConn:
         pass
 
 
+def _terminations(conn):
+    return [p for sql, p in conn.executed if "pg_terminate_backend" in sql]
+
+
 def test_a_new_session_ends_the_run_s_own_dead_session_that_still_holds_the_lock():
-    conn = _TakeoverConn(holder_pid=77)
-    vault.lock_ingestion(conn, "c", holder="vault pipeline", previous_pid=77)
-    assert ("SELECT pg_terminate_backend(%s)", (77,)) in conn.executed
+    conn = _TakeoverConn(holder=(77, "t0"))
+    vault.lock_ingestion(conn, "c", holder="vault pipeline", previous_session=(77, "t0"))
+    assert _terminations(conn) == [(77, "t0")]     # matched by pid AND start on the server
     assert conn.executed[-1][1] == (vault.INGESTION_LOCK_CLASS, "c")
 
 
 def test_another_holder_is_never_ended():
-    conn = _TakeoverConn(holder_pid=88)
+    for holder in ((88, "t0"), (77, "t1")):         # another pid, or the same pid reused later
+        conn = _TakeoverConn(holder=holder)
+        with pytest.raises(vault.CollectionBusyError, match="another ingestion holds"):
+            vault.lock_ingestion(conn, "c", holder="vault pipeline", previous_session=(77, "t0"))
+        assert _terminations(conn) == []
+    conn = _TakeoverConn(holder=(77, "t0"))
     with pytest.raises(vault.CollectionBusyError, match="another ingestion holds"):
-        vault.lock_ingestion(conn, "c", holder="vault pipeline", previous_pid=77)
-    assert not any("pg_terminate_backend" in sql for sql, _ in conn.executed)
-    with pytest.raises(vault.CollectionBusyError, match="another ingestion holds"):
-        vault.lock_ingestion(_TakeoverConn(holder_pid=77), "c", holder="load")  # no previous
+        vault.lock_ingestion(conn, "c", holder="load")  # no previous session
+    assert _terminations(conn) == []
+
+
+def test_a_previous_session_already_gone_frees_the_lock():
+    conn = _TakeoverConn(holder=(77, "t0"), terminate="gone")
+    vault.lock_ingestion(conn, "c", holder="p", previous_session=(77, "t0"))
+    assert conn.executed[-1][1] == (vault.INGESTION_LOCK_CLASS, "c")
 
 
 def test_a_previous_session_that_cannot_be_ended_is_named(monkeypatch):
-    with pytest.raises(vault.CollectionBusyError, match=r"previous vault session \(pid 77\).*server refused"):
-        vault.lock_ingestion(_TakeoverConn(77, terminates=False), "c", holder="p", previous_pid=77)
+    with pytest.raises(vault.CollectionBusyError,
+                       match=r"previous vault session \(pid 77\).*server refused: InsufficientPrivilege"):
+        vault.lock_ingestion(_TakeoverConn((77, "t0"), terminate="refused"), "c", holder="p",
+                             previous_session=(77, "t0"))
     monkeypatch.setenv(vault.TAKEOVER_WAIT_ENV, "0.2")
     with pytest.raises(vault.CollectionBusyError, match=r"did not end within 0.2 s"):
-        vault.lock_ingestion(_TakeoverConn(77, ends=False), "c", holder="p", previous_pid=77)
+        vault.lock_ingestion(_TakeoverConn((77, "t0"), ends=False), "c", holder="p",
+                             previous_session=(77, "t0"))
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "x", "", "inf", "nan"])

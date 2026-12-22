@@ -586,6 +586,7 @@ def _counting_sessions(env, monkeypatch):
     def connect():
         env.conn.closed = False
         env.conn.lock_held = 1
+        env.conn.pid = 4242 + len(sessions)            # each session its own server pid
         sessions.append(env.conn)
         return env.conn
 
@@ -625,7 +626,7 @@ def test_the_pipeline_opens_a_new_vault_session_before_load(env, monkeypatch, ca
     real_lock = vault_mod.lock_ingestion
 
     def lock_ingestion(conn, collection, **kwargs):
-        seen.setdefault("previous_pid", []).append(kwargs.get("previous_pid"))
+        seen.setdefault("previous", []).append(kwargs.get("previous_session"))
         return real_lock(conn, collection, **kwargs)
 
     monkeypatch.setattr(stages, "run_pipeline", lose_the_session_before_load)
@@ -637,7 +638,8 @@ def test_the_pipeline_opens_a_new_vault_session_before_load(env, monkeypatch, ca
     assert len(locks) == 2                          # the lock taken again on the new session
     exclusive = [p for sql, p in env.conn.executed if "pg_try_advisory_lock(" in sql]
     assert [p[0] for p in exclusive] == [INGESTION_LOCK_CLASS] * 2  # and the ingestion lock
-    assert seen["previous_pid"] == [None, 4242]     # the first session's pg_backend_pid()
+    # The first session's identity, not the new one's (4243): the takeover targets it.
+    assert seen["previous"] == [None, (4242, "start-4242")]
     assert [r["command"] for r in env.reports] == ["plan", "embed", "load"]
     assert [m[0] for m in env.conn.ingestions] == ["d1", "d2"]
 
@@ -716,3 +718,12 @@ def test_the_pipeline_guards_check_both_locks(env, monkeypatch, capsys):
     assert rc == 0, capsys.readouterr().err
     assert _guard_checks(env.conn, seen["guard"]) == _BOTH_LOCKS
     assert _guard_checks(env.conn, seen["load_guard"]) == _BOTH_LOCKS
+
+
+def test_a_bad_takeover_wait_is_a_usage_error_before_any_work(env, monkeypatch, capsys):
+    import data_orchestrator.vault as vault_mod
+
+    monkeypatch.setenv("DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S", "0")
+    monkeypatch.setattr(vault_mod, "connect", lambda: pytest.fail("connected"))
+    assert cli.main(["vault", "--corpus", "company", "--pipeline"]) == 2
+    assert "DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S" in capsys.readouterr().err

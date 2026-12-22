@@ -245,10 +245,13 @@ def test_a_new_session_takes_the_lock_from_the_run_s_own_previous_session(clean_
     previous, other, new = (psycopg2.connect(clean_pg) for _ in range(3))
     try:
         vault.lock_ingestion(previous, "zz-take", holder="vault pipeline")
-        pid = vault.backend_pid(previous)
+        pid, started = vault.session_identity(previous)
         with pytest.raises(vault.CollectionBusyError, match="another ingestion holds"):
-            vault.lock_ingestion(other, "zz-take", holder="load", previous_pid=pid + 1)
-        vault.lock_ingestion(new, "zz-take", holder="vault pipeline", previous_pid=pid)
+            vault.lock_ingestion(other, "zz-take", holder="load", previous_session=(pid + 1, started))
+        with pytest.raises(vault.CollectionBusyError, match="another ingestion holds"):
+            vault.lock_ingestion(other, "zz-take", holder="load", previous_session=(pid, None))
+        vault.lock_ingestion(new, "zz-take", holder="vault pipeline",
+                             previous_session=(pid, started))
         vault.check_ingestion_lock(new, "zz-take", holder="vault pipeline")
         with new.cursor() as cur:
             cur.execute("SELECT count(*) FROM pg_stat_activity WHERE pid = %s", (pid,))

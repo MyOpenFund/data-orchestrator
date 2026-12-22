@@ -1200,14 +1200,14 @@ exclusive (class 7469), on the same session: two overlapping runs (two cron
 runs, a manual run beside the nightly one) would otherwise embed the same
 backlog twice. The second stops before any work with `CollectionBusyError:
 <run>: another ingestion holds collection '<name>' (vault advisory lock 7469;
-held by pid …)` (after `error: fatal:`, or `error: fatal (plan):` for
+held by pid …)` (after `error: fatal:`, or `error: fatal (<stage>):` for
 `--pipeline`), exit 1, and a `failed` row in `runs`. A `sync-metadata` dry run
 is not affected. `vault --pipeline` keeps its first vault session for `load`
 while that session still holds both locks (closing it would let another run
 take the ingestion lock in between); a new session, when the first was lost
 during embed, ends that previous session on the server
-(`pg_terminate_backend` on its recorded pid, allowed for the same role, then
-waits at most `DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S` seconds, default 10, for
+(`pg_terminate_backend` on its recorded pid and session start, so never a
+later session given the same pid; allowed for the same role, then waits at most `DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S` seconds, default 10, for
 it to go) if it still holds the ingestion lock, and never ends another run's.
 
 **A stale lock.** A run whose machine went to sleep or lost its network

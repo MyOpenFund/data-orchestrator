@@ -1968,7 +1968,7 @@ def _run_pipeline(args, route, collection: str) -> int:
                  else state_dir() / "work" / f"{collection}-{stamp}.jsonl")
     spool_dir = (Path(args.spool).expanduser() if args.spool
                  else state_dir() / "spool" / collection)
-    session = {"conn": None, "pid": None}
+    session = {"conn": None, "identity": None}
     embedder = None
     reports: list = []
     stage_started = {"plan": started_at}
@@ -2002,7 +2002,7 @@ def _run_pipeline(args, route, collection: str) -> int:
         vault.lock_ingestion: closing it would free the ingestion lock for another run to take
         before this one takes it again. It may not outlive hours of embedding (a Mac asleep,
         the tailnet down): then a new session takes both locks, ending the first one on the
-        server if that dead session still holds the ingestion lock."""
+        server (matched by pid and start) if that dead session still holds the ingestion lock."""
         old = session["conn"]
         try:
             vault_mod.check_ingestion_lock(old, collection, holder="vault pipeline")
@@ -2018,8 +2018,8 @@ def _run_pipeline(args, route, collection: str) -> int:
             pass
         conn = session["conn"] = vault_mod.connect()
         vault_mod.lock_ingestion(conn, collection, holder="vault pipeline",
-                                 previous_pid=session["pid"])
-        session["pid"] = vault_mod.backend_pid(conn)
+                                 previous_session=session["identity"])
+        session["identity"] = vault_mod.session_identity(conn)
         vault_mod.require_contract_schema(conn)
         return (_load_ledger(vault_mod, conn, args, collection, identity),
                 _lock_guard(vault_mod, conn, collection, "vault pipeline"))
@@ -2027,7 +2027,7 @@ def _run_pipeline(args, route, collection: str) -> int:
     try:
         conn = session["conn"] = vault_mod.connect()
         vault_mod.lock_ingestion(conn, collection, holder="vault pipeline")
-        session["pid"] = vault_mod.backend_pid(conn)
+        session["identity"] = vault_mod.session_identity(conn)
         vault_mod.require_contract_schema(conn)
         ledger = _load_ledger(vault_mod, conn, args, collection, identity)
         store = _stage_store(settings)
