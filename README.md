@@ -410,11 +410,16 @@ the stages.
   that document, an Item the primary document; spec 5.9), and `document_url`
   stays the row's (the primary document); a part of a split complete
   submission (before ~2001, empty url) keeps the row's `source_url`. A
-  filing whose spool reads cleanly, for the same Markdown (the work item's
-  `sha256`: a filing converted again is embedded again), with
-  the same model, chunking and BM25 parameters is skipped; a spool that fails
-  to read (a killed process) or was made with other parameters is written
-  again (`spools_rewritten`). A filing the gate refuses gets no spool and is
+  filing whose spool reads cleanly, with the same model, chunking and BM25
+  parameters and the work item's payload on its points is skipped; a spool that
+  fails to read (a killed process), was made with other parameters or carries
+  another payload is written again (`spools_rewritten`). The payload covers the
+  Markdown (`sha256`), the sidecar (`sections_sha256`) and every corrected field
+  (a date, a name, `accepted_at`): a filing converted again, or whose vault row
+  was corrected before a new `plan`, is embedded again. Not compared: the keys
+  the engine writes itself and `source_url` (a section's points carry their own
+  document's); the order of the keys and a null in place of an absent key are no
+  difference. A filing the gate refuses gets no spool and is
   counted apart (`docs_refused_coverage`, named in
   `refused_coverage_doc_ids` and on stderr with the section and the lines
   lost). Every refusal is also written whole, one JSON line each (`doc_id`,
@@ -422,9 +427,10 @@ the stages.
   `run_started_at`), to `coverage-refusals.jsonl` in the spool directory,
   appended run after run: the report names only the first
   `DATA_ORCHESTRATOR_REPORT_DOC_IDS`. A missing file, a sidecar that does not
-  tile the Markdown or of another schema, or a Markdown whose bytes do not
-  hash to the work item's `sha256` (converted again since plan: plan again)
-  fails that filing, named; the run goes on. A filing that fails or is
+  tile the Markdown or of another schema, or a Markdown or a sidecar whose
+  bytes do not hash to the work item's `sha256` or `sections_sha256` (converted
+  again since plan: plan again) fails that filing, named; the run goes on. A
+  row without `sections_sha256` has no sidecar check. A filing that fails or is
   refused by the gate has its earlier spool, which did not match, removed
   (`spools_removed`, on stderr when not 0): `load` never picks up the spool
   of an earlier Markdown for it. A spool that matched is never touched. Its report is
@@ -438,10 +444,11 @@ the stages.
   (`core.prepare_collection`: the hybrid layout and the company payload
   indexes), then per filing: already in `rag_ingestions` for the collection:
   skipped (its leftover spool removed); no spool: counted (`docs_no_spool`);
-  a spool whose points carry another `sha256` than the work item's (embedded
-  before the filing was converted again and planned again) is refused by name
-  (`SpoolError ... (identity): sha256 ...`), a failed filing (a spool with no
-  point carries no `sha256` and cannot be checked);
+  a spool whose points carry another payload than the work item's (embedded
+  before the filing was converted again, or its row corrected, and planned
+  again; same comparison as `embed`) is refused by name, with the keys that
+  differ (`SpoolError ... (identity): ...`), a failed filing: run `embed` again
+  (a spool with no point carries no payload and cannot be checked);
   else the spool is upserted (`rag_engine.spool.load_spool`), then the filing
   is recorded in `rag_ingestions` (chunk count; `embedding_version`
   `e5-prefixes-v1+chunking-v2+min_words=0+year_row_alone+Qdrant/bm25@<revision, 7 digits>`), then the
