@@ -219,7 +219,14 @@ class Cursor:
             self._rows = []
             return
         if flat.startswith("SELECT count(*) FROM rag_ingestions"):
-            self._rows = [(sum(1 for r in self._conn.ledger if (r["chunk_count"] or 0) > 0),)]
+            self._rows = [(sum(1 for r in self._conn.ledger if (r["chunk_count"] or 0) > 0)
+                           + sum(self._conn.other_corpora.values()),)]
+            return
+        if flat.startswith("SELECT corpus, count(*) FROM rag_ingestions"):
+            assert params["collection"]
+            counts = {**({CORPUS: len(self._conn.ledger)} if self._conn.ledger else {}),
+                      **self._conn.other_corpora}
+            self._rows = sorted(counts.items())
             return
         if "FROM rag_ingestions r" in flat:
             assert params["collection"] == COLLECTION and params["corpus"] == CORPUS
@@ -248,6 +255,7 @@ class Conn:
     def __init__(self, ledger=(), *, other_ids=(), documents=None):
         self.ledger = list(ledger)
         self.other_ids = list(other_ids)
+        self.other_corpora = {}  # {corpus: documents the ledger records under it}
         self.documents = dict(documents or {})
         self.executed = []
         self.closed = False
@@ -356,6 +364,43 @@ def test_cli_default_csv_goes_to_the_state_dir(cli_env, tmp_path):
     assert cli.main(["reconcile", "--collection", COLLECTION]) == 0
     (path,) = (tmp_path / "state").glob(f"reconcile-{COLLECTION}-*.csv")
     assert path.read_text(encoding="utf-8").startswith("doc_id,class,")
+
+
+@pytest.mark.parametrize("recorded,said", [
+    ({"company": 3}, ["company (3)", "run again with --corpus company"]),
+    ({"company": 3, "macro": 1}, ["company (3), macro (1)",
+                                  "run again with --corpus set to one of them"]),
+    ({}, ["records no document of this collection under any corpus"]),
+])
+def test_cli_a_corpus_the_ledger_does_not_record_is_no_clean_audit(
+        cli_env, capsys, tmp_path, monkeypatch, recorded, said):
+    """--corpus forgotten on the company collection: every point would be "elsewhere", no class
+    counted, a header-only CSV and exit 0 on a collection that may well have drifted."""
+    store, conn = cli_env
+    put(store, doc("gone", corpus="company") + doc("orph", corpus="company"))
+    conn.other_corpora = recorded
+    monkeypatch.setattr(rc, "scan_points", lambda *a, **k: pytest.fail("scanned"))
+    before = snapshot(store)
+    earlier = tmp_path / "earlier.csv"
+    earlier.write_text("the CSV of an earlier audit", encoding="utf-8")
+    assert cli.main(["reconcile", "--collection", COLLECTION]) == 1
+    assert cli.main(["reconcile", "--collection", COLLECTION, "--csv", str(earlier)]) == 1
+    captured = capsys.readouterr()
+    assert "error: fatal: UnrecordedCorpusError:" in captured.err
+    for text in [f"'{COLLECTION}'", f"'{CORPUS}'", *said]:
+        assert text in captured.err
+    assert "Done" not in captured.out
+    assert not list((tmp_path / "state").glob("*.csv"))
+    assert earlier.read_text(encoding="utf-8") == "the CSV of an earlier audit"
+    assert snapshot(store) == before and conn.closed
+
+
+def test_cli_a_corpus_beside_others_in_the_ledger_is_audited(cli_env, capsys):
+    store, conn = cli_env
+    put(store, doc("a") + doc("theirs", corpus="company"))
+    conn.ledger, conn.other_corpora, conn.other_ids = [row("a")], {"company": 1}, ["theirs"]
+    assert cli.main(["reconcile", "--collection", COLLECTION]) == 0
+    assert "  points elsewhere   : 2 (other corpora)" in capsys.readouterr().out
 
 
 def test_cli_an_empty_qdrant_for_a_recorded_ledger_is_fatal(cli_env, capsys):

@@ -12,7 +12,8 @@ one, or points the ledger does not record (orphans).
 its CSV and its summary. The cleanup (``--write``) waits for a decision on who
 may delete ledger rows and points (memory-dev, reconcile plan, phase 2).
 
-What it reads:
+What it reads, once the ledger is known to record ``corpus`` in the collection
+(:func:`require_recorded_corpus`):
 
 1. the ledger rows of ``(collection, corpus)`` left-joined with their
    ``documents`` row, and the ``doc_id`` s the collection's ledger records
@@ -75,8 +76,15 @@ LEDGER_SQL = (
 )
 OTHER_CORPUS_SQL = ("SELECT DISTINCT doc_id FROM rag_ingestions WHERE collection = %(collection)s "
                     "AND corpus <> %(corpus)s")
+RECORDED_CORPORA_SQL = ("SELECT corpus, count(*) FROM rag_ingestions "
+                        "WHERE collection = %(collection)s GROUP BY corpus ORDER BY corpus")
 ORPHAN_SQL = ("SELECT doc_id, deleted_at FROM documents WHERE corpus = %(corpus)s "
               "AND doc_id = ANY(%(doc_ids)s)")
+
+
+class UnrecordedCorpusError(SyncError):
+    """The collection holds points and ``rag_ingestions`` records none of its
+    documents under the audited corpus: there is nothing to audit it against."""
 
 
 @dataclass(frozen=True)
@@ -209,6 +217,31 @@ def other_corpus_ids(conn, corpus: str, collection: str) -> set[str]:
         return {doc_id for (doc_id,) in cur.fetchall()}
 
 
+def require_recorded_corpus(conn, store, *, corpus: str, collection: str) -> None:
+    """Raise :class:`UnrecordedCorpusError` when ``collection`` holds points and the
+    ledger has no row of it for ``corpus`` (``--corpus`` forgotten, most often): the
+    points of the corpora it does record would all be left out as another corpus's,
+    and the audit would end with no drift. An empty collection passes."""
+    from .vault import _holds_points
+
+    with conn.cursor() as cur:
+        cur.execute(RECORDED_CORPORA_SQL, {"collection": collection})
+        recorded = dict(cur.fetchall())
+    conn.rollback()
+    if corpus in recorded or not _holds_points(store, collection):
+        return
+    if recorded:
+        found = ("it records " + ", ".join(f"{c} ({n})" for c, n in recorded.items())
+                 + " (documents): run again with --corpus "
+                 + (next(iter(recorded)) if len(recorded) == 1 else "set to one of them"))
+    else:
+        found = ("it records no document of this collection under any corpus: check "
+                 "--collection, and that DATABASE_URL and QDRANT_HOST / QDRANT_PORT go together")
+    raise UnrecordedCorpusError(
+        f"collection {collection!r} holds points and rag_ingestions has no row of it for corpus "
+        f"{corpus!r}; {found}. Nothing was audited, no CSV was written")
+
+
 def orphan_rows(conn, corpus: str, doc_ids: Sequence[str]) -> dict[str, VaultDoc]:
     if not doc_ids:
         return {}
@@ -297,9 +330,12 @@ def run_reconcile(conn, store, *, corpus: str, collection: str, csv_path: Path,
     ``csv_path``. Reads only. Raises ``vault.MissingPointsError`` when the
     ledger records documents with points and this Qdrant holds none of the
     collection (another instance, a lost volume): an audit there would class
-    every document ``missing-in-qdrant``."""
+    every document ``missing-in-qdrant``. Raises :class:`UnrecordedCorpusError`,
+    before the CSV is created, when the ledger does not record ``corpus`` in a
+    collection that holds points."""
     from . import vault as vault_mod
 
+    require_recorded_corpus(conn, store, corpus=corpus, collection=collection)
     # The CSV is opened first: a path that cannot be written fails before the scan.
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     with csv_path.open("w", encoding="utf-8", newline="") as fh:

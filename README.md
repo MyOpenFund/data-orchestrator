@@ -1362,7 +1362,7 @@ first, vectors byte-identical before and after, then production) is in
 ## Auditing Qdrant against the ledger (reconcile)
 
 ```bash
-data-orchestrator reconcile --collection central-bank-e5b-v1            # corpus central-bank
+data-orchestrator reconcile --collection central-bank-e5b-v1            # corpus central-bank, the default
 data-orchestrator reconcile --corpus company --collection company-e5b-v2
 ```
 
@@ -1400,6 +1400,12 @@ has one row per document of a class other than `ok` and `empty`: `doc_id`,
 `class`, `ledger_chunk_count`, `points`, `points_sha256`, `vault_sha256`,
 `points_corpus` (sets joined by `;`), `note`.
 
+**The ledger must record the corpus in the collection.** When the collection
+holds points and `rag_ingestions` has no row of it for `--corpus` (forgotten
+on `company-e5b-v2`, say), nothing is audited: `UnrecordedCorpusError`, exit 1,
+no CSV; the message names the corpora the ledger records for the collection
+and the `--corpus` to use, or says that it records none.
+
 Run beside an ingestion, the audit can see points written and not recorded
 yet (`orphan-live`, `count-mismatch`): run it again once the ingestion ended.
 
@@ -1409,7 +1415,8 @@ stderr; `1` a fatal error (the vault or Qdrant unreachable, a refused key, a
 collection that does not exist, or a Qdrant that holds no point of a
 collection the ledger records points in, `MissingPointsError`, [as for an
 ingestion](#the-write-protocol): an audit there would class every document
-`missing-in-qdrant`); `2` a usage or configuration error (`--write`, a flag of
+`missing-in-qdrant`; or a corpus the ledger does not record in the collection,
+`UnrecordedCorpusError`); `2` a usage or configuration error (`--write`, a flag of
 the ingestion sources, `--page-size` below 1).
 
 ## Deploying with the documents contract
