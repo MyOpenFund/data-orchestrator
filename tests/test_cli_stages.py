@@ -11,6 +11,7 @@ from rag_engine.store import QdrantStore
 
 from data_orchestrator import cli, core, stages
 from data_orchestrator.sources.vault import _SELECT_COLUMNS
+from data_orchestrator.vault import COLLECTION_LOCK_CLASS, INGESTION_LOCK_CLASS
 
 from .test_cli_args import _DispatchConn
 from .test_stages import (PARTS, FakeSparse, FakeTokenizer, FormulaSparse, _filing,
@@ -350,6 +351,8 @@ def test_load_upserts_records_and_deletes_the_spools(env, capsys):
     (rep,) = env.reports
     assert rep["command"] == "load" and rep["totals"]["docs_new"] == 2
     assert any("pg_try_advisory_lock_shared" in sql for sql, _ in env.conn.executed)
+    assert [p for sql, p in env.conn.executed
+            if "pg_try_advisory_lock(" in sql] == [(INGESTION_LOCK_CLASS, "company-e5b-v2")]
 
 
 @pytest.mark.parametrize("command", ["load", "pipeline", "sync-metadata", "sync-metadata write"])
@@ -575,22 +578,68 @@ def test_the_pipeline_chains_the_three_stages(env, capsys):
     assert len(env.built) == 1
 
 
-def test_the_pipeline_opens_a_new_vault_session_before_load(env, monkeypatch, capsys):
+def _counting_sessions(env, monkeypatch):
     import data_orchestrator.vault as vault_mod
 
     sessions = []
 
     def connect():
         env.conn.closed = False
+        env.conn.lock_held = 1
+        env.conn.pid = 4242 + len(sessions)            # each session its own server pid
         sessions.append(env.conn)
         return env.conn
 
     monkeypatch.setattr(vault_mod, "connect", connect)
+    return sessions
+
+
+def test_the_pipeline_keeps_its_vault_session_for_load_while_it_holds_the_locks(
+        env, monkeypatch, capsys):
+    """Closing it would free the ingestion lock for another run before load takes it again."""
+    sessions = _counting_sessions(env, monkeypatch)
+    rc = cli.main(["vault", "--corpus", "company", "--pipeline"])
+    assert rc == 0, capsys.readouterr().err
+    assert len(sessions) == 1
+    exclusive = [p for sql, p in env.conn.executed if "pg_try_advisory_lock(" in sql]
+    assert [p[0] for p in exclusive] == [INGESTION_LOCK_CLASS]   # taken once, never let go
+    assert not any("pg_terminate_backend" in sql for sql, _ in env.conn.executed)
+    assert [r["command"] for r in env.reports] == ["plan", "embed", "load"]
+    assert [m[0] for m in env.conn.ingestions] == ["d1", "d2"]
+
+
+def test_the_pipeline_opens_a_new_vault_session_before_load(env, monkeypatch, capsys):
+    """The first session was lost during embed: a new one takes both locks again, and is
+    allowed to end the run's own previous session (its pid) if that one still holds them."""
+    import data_orchestrator.vault as vault_mod
+
+    sessions = _counting_sessions(env, monkeypatch)
+    real_run_pipeline = stages.run_pipeline
+    seen = {}
+
+    def lose_the_session_before_load(*args, reconnect, **kwargs):
+        def lost_then_reconnect():
+            env.conn.lock_held = 0                  # the first session no longer holds them
+            return reconnect()
+        return real_run_pipeline(*args, reconnect=lost_then_reconnect, **kwargs)
+
+    real_lock = vault_mod.lock_ingestion
+
+    def lock_ingestion(conn, collection, **kwargs):
+        seen.setdefault("previous", []).append(kwargs.get("previous_session"))
+        return real_lock(conn, collection, **kwargs)
+
+    monkeypatch.setattr(stages, "run_pipeline", lose_the_session_before_load)
+    monkeypatch.setattr(vault_mod, "lock_ingestion", lock_ingestion)
     rc = cli.main(["vault", "--corpus", "company", "--pipeline"])
     assert rc == 0, capsys.readouterr().err
     assert len(sessions) == 2                       # plan + embed, then load
     locks = [sql for sql, _ in env.conn.executed if "pg_try_advisory_lock_shared" in sql]
     assert len(locks) == 2                          # the lock taken again on the new session
+    exclusive = [p for sql, p in env.conn.executed if "pg_try_advisory_lock(" in sql]
+    assert [p[0] for p in exclusive] == [INGESTION_LOCK_CLASS] * 2  # and the ingestion lock
+    # The first session's identity, not the new one's (4243): the takeover targets it.
+    assert seen["previous"] == [None, (4242, "start-4242")]
     assert [r["command"] for r in env.reports] == ["plan", "embed", "load"]
     assert [m[0] for m in env.conn.ingestions] == ["d1", "d2"]
 
@@ -623,3 +672,58 @@ def test_a_spooled_filing_is_skipped_by_a_second_embed(env, capsys):
     assert rep["totals"]["docs_skipped"] == 2 and rep["totals"]["docs_new"] == 0
     _points_read, meta = read_spool(env.spool / "d1.npz")
     assert meta["model"] == MODEL
+
+
+def _guard_checks(conn, guard):
+    """The (lock class, mode) pairs one call of ``guard`` checks on ``conn``."""
+    before = len(conn.executed)
+    guard()
+    return [(p[0], p[2]) for sql, p in conn.executed[before:] if "FROM pg_locks" in sql]
+
+
+_BOTH_LOCKS = [(COLLECTION_LOCK_CLASS, "ShareLock"), (INGESTION_LOCK_CLASS, "ExclusiveLock")]
+
+
+def test_the_load_guard_checks_both_locks(env, monkeypatch, capsys):
+    seen = {}
+    real = stages.load_work
+
+    def load_work(*args, guard=None, **kwargs):
+        seen["guard"] = guard
+        return real(*args, guard=guard, **kwargs)
+
+    _plan(env)
+    _embed(env)
+    monkeypatch.setattr(stages, "load_work", load_work)
+    rc = cli.main(["load", "--work", str(env.work), "--spool", str(env.spool)])
+    assert rc == 0, capsys.readouterr().err
+    assert _guard_checks(env.conn, seen["guard"]) == _BOTH_LOCKS
+
+
+def test_the_pipeline_guards_check_both_locks(env, monkeypatch, capsys):
+    seen = {}
+    real = stages.run_pipeline
+
+    def run_pipeline(*args, guard=None, reconnect=None, **kwargs):
+        seen["guard"] = guard
+
+        def reconnect_and_keep():
+            ledger, load_guard = reconnect()
+            seen["load_guard"] = load_guard
+            return ledger, load_guard
+        return real(*args, guard=guard, reconnect=reconnect_and_keep, **kwargs)
+
+    monkeypatch.setattr(stages, "run_pipeline", run_pipeline)
+    rc = cli.main(["vault", "--corpus", "company", "--pipeline"])
+    assert rc == 0, capsys.readouterr().err
+    assert _guard_checks(env.conn, seen["guard"]) == _BOTH_LOCKS
+    assert _guard_checks(env.conn, seen["load_guard"]) == _BOTH_LOCKS
+
+
+def test_a_bad_takeover_wait_is_a_usage_error_before_any_work(env, monkeypatch, capsys):
+    import data_orchestrator.vault as vault_mod
+
+    monkeypatch.setenv("DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S", "0")
+    monkeypatch.setattr(vault_mod, "connect", lambda: pytest.fail("connected"))
+    assert cli.main(["vault", "--corpus", "company", "--pipeline"]) == 2
+    assert "DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S" in capsys.readouterr().err

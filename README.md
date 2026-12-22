@@ -149,6 +149,7 @@ the `vault` source:
    | `DATA_ORCHESTRATOR_DOTENV` | optional (default: unset, the `.env` is searched as described below), **real environment only** (never read from a `.env`): explicit path of the `.env` to load instead of searching (a relative path is resolved against the current directory; the absolute path is what is read and printed); a missing file is an error (exit 2 from the CLI, `FileNotFoundError` for a library caller) |
    | `DATA_ORCHESTRATOR_PG_KEEPALIVES_IDLE` / `_INTERVAL` / `_COUNT` | optional, TCP keepalives of the vault connection (libpq `keepalives_idle`, `keepalives_interval`, `keepalives_count`; always on; defaults `30` s, `10` s, `3`): while the connection is **idle**, a dead peer (a laptop asleep, a dropped link) is noticed within idle + interval x count seconds. Keepalives do not fire while a request waits for an answer: see the next line. A whole number >= 1, else exit 2 |
    | `DATA_ORCHESTRATOR_PG_TCP_USER_TIMEOUT_MS` | optional, libpq `tcp_user_timeout` of the vault connection, in milliseconds (default `30000`; `0` = the system default): a request sent into a dead link (data never acknowledged) fails after that long instead of waiting for TCP's retransmissions (about 15 minutes on Linux); the run then stops with `VaultSessionLost`. **Linux only**: libpq ignores it where the system has no `TCP_USER_TIMEOUT` (macOS), where such a request waits for the system's retransmission limit. A whole number >= 0, else exit 2 |
+   | `DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S` | optional, seconds `vault --pipeline` waits, before `load`, for its own lost vault session to end once it asked the server to end it (`pg_terminate_backend`: that dead session still held the ingestion lock); default `10`. A number > 0, else exit 2 |
    | `DATA_ORCHESTRATOR_LOG_LEVEL` | optional, level of the log lines the CLI sends to stderr (this package's and the engine's: model loaded, collection created, a text file with invalid bytes, …): `DEBUG`, `INFO` (default), `WARNING`, `ERROR`, `CRITICAL`; anything else is an error (exit 2) |
    | `DATA_ORCHESTRATOR_STATE_DIR` | optional, where the `--no-vault` file ledger and run reports are written; defaults to `<repo>/state` (`~` is expanded) |
    | `DATA_ORCHESTRATOR_SUPPORTED_MIME_TYPES` | optional comma list narrowing the types the vault selection offers to the engine (default: every type the pinned engine reads; see [Supported document types](#supported-document-types)); a type the engine cannot read is an error (exit 2) |
@@ -1174,9 +1175,9 @@ then writes, and a batch of an ingestion that started before the correction
 writes whole payloads with the old metadata. The two now exclude each other
 through a Postgres advisory lock on the collection, taken by the run's vault
 connection and released when it closes (or the process dies): an ingestion
-holds it shared (ingestions do not exclude each other: the `vault` source,
-and `cb_corpus` in vault mode, with or without `--no-resume`),
-`sync-metadata --write` holds it exclusive. A dry run holds it shared: it
+holds it shared (the `vault` source, `cb_corpus` in vault mode with or
+without `--no-resume`, `load`, `vault --pipeline`), `sync-metadata --write`
+holds it exclusive. A dry run holds it shared: it
 only reads, so it neither stops an ingestion from starting nor waits for one
 (a nightly ingestion is never lost to a dry run), but it does not run beside
 a `--write`. A dry run made while an ingestion writes may report, for the
@@ -1193,10 +1194,28 @@ and the message says so. **The lock only knows runs of this version**: an
 ingestion started by an older checkout (another machine), or a disk-source
 run with `--no-vault`, takes no lock; check that none runs before `--write`.
 
+**One ingestion of a collection at a time.** Every run that writes points
+(the four above) also takes a second advisory lock on the collection,
+exclusive (class 7469), on the same session: two overlapping runs (two cron
+runs, a manual run beside the nightly one) would otherwise embed the same
+backlog twice. The second stops before any work with `CollectionBusyError:
+<run>: another ingestion holds collection '<name>' (vault advisory lock 7469;
+held by pid …)` (after `error: fatal:`, or `error: fatal (<stage>):` for
+`--pipeline`), exit 1, and a `failed` row in `runs`. A `sync-metadata` dry run
+is not affected. `vault --pipeline` keeps its first vault session for `load`
+while that session still holds both locks (closing it would let another run
+take the ingestion lock in between); a new session, when the first was lost
+during embed, ends that previous session on the server
+(`pg_terminate_backend` on its recorded pid and session start, so never a
+later session given the same pid; allowed for the same role, then waits at most `DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S` seconds, default 10, for
+it to go) if it still holds the ingestion lock, and never ends another run's.
+
 **A stale lock.** A run whose machine went to sleep or lost its network
 stops (see below), but the server does not know: it keeps that session, and
-its lock, until its own TCP keepalive ends it (by default after about two
-hours on Linux), and every run until then is refused although nothing runs.
+its locks, until its own TCP keepalive ends it (by default after about two
+hours on Linux), and every run until then is refused although nothing runs:
+`sync-metadata --write` and, since the ingestion lock, every other ingestion
+of that collection too (the nightly one included).
 Clear it once the refusal's holder is known to be dead (its `application`
 names the machine: check there that no `data-orchestrator` process is left,
 `pgrep -fl 'data[-_]orchestrator'`): with the vault's admin role, the
@@ -1204,8 +1223,9 @@ statement the refusal prints, `SELECT pg_terminate_backend(<pid>);`. Or wait
 for the server to drop the session. All the holders, with their sessions:
 `SELECT l.pid, l.mode, a.application_name, a.client_addr, a.backend_start FROM
 pg_locks l LEFT JOIN pg_stat_activity a USING (pid) WHERE l.locktype =
-'advisory' AND l.classid = 7468;`. **Recommended on the vault's Postgres**
-(the NAS): server-side keepalives, so that a dead client's session goes
+'advisory' AND l.classid IN (7468, 7469);`. **Needed on the vault's Postgres**
+(the NAS) once ingestions run on a schedule: server-side keepalives, so that a
+dead client's session goes
 within minutes, e.g. `tcp_keepalives_idle = 60`, `tcp_keepalives_interval =
 10`, `tcp_keepalives_count = 6` in `postgresql.conf` (or `ALTER SYSTEM SET`,
 then a reload).

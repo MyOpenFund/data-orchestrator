@@ -348,11 +348,21 @@ def _holds_points(store, collection: str) -> bool:
 # back). A Postgres session-level advisory lock on (COLLECTION_LOCK_CLASS,
 # hashtext(collection)), held by the vault connection of the run and released
 # when it closes (or when the process dies). Ingestion runs and sync-metadata
-# dry runs take it SHARED, so they never exclude each other; sync-metadata
-# --write takes it EXCLUSIVE.
+# dry runs take it SHARED, so this lock never makes them exclude each other
+# (the ingestion lock below does, between ingestions); sync-metadata --write
+# takes it EXCLUSIVE.
 # Diagnosis: SELECT * FROM pg_locks WHERE locktype = 'advisory' AND classid = 7468;
+#
+# Ingestion lock: every run that writes points of a collection (an ingestion
+# in vault mode, ``load``, ``vault --pipeline``) also takes a second advisory
+# lock, (INGESTION_LOCK_CLASS, hashtext(collection)), EXCLUSIVE, on the same
+# session: two such runs (two overlapping cron runs, a manual run beside the
+# nightly one) never embed the same backlog at once, while an ingestion and a
+# sync-metadata dry run still run side by side (the collection lock stays
+# shared). Diagnosis: ... AND classid = 7469;
 # ---------------------------------------------------------------------------
 COLLECTION_LOCK_CLASS = 7468
+INGESTION_LOCK_CLASS = 7469
 
 _LOCK_SQL = {
     False: "SELECT pg_try_advisory_lock_shared(%s, hashtext(%s))",
@@ -382,7 +392,8 @@ _HOLDS_SQL = (
 )
 
 
-def check_collection_lock(conn, collection: str, *, exclusive: bool, holder: str) -> None:
+def check_collection_lock(conn, collection: str, *, exclusive: bool, holder: str,
+                          lock_class: int = COLLECTION_LOCK_CLASS) -> None:
     """Check, on the run's own session, that it is alive and still holds the
     collection lock taken by :func:`lock_collection`; raise
     :class:`VaultSessionLost` otherwise. One small query; the transaction it
@@ -390,7 +401,7 @@ def check_collection_lock(conn, collection: str, *, exclusive: bool, holder: str
     mode = "ExclusiveLock" if exclusive else "ShareLock"
     try:
         with conn.cursor() as cur:
-            cur.execute(_HOLDS_SQL, (COLLECTION_LOCK_CLASS, collection, mode))
+            cur.execute(_HOLDS_SQL, (lock_class, collection, mode))
             (held,) = cur.fetchone()
         conn.rollback()
     except Exception as exc:  # noqa: BLE001 — any failure of this query means the session is unusable
@@ -404,32 +415,148 @@ def check_collection_lock(conn, collection: str, *, exclusive: bool, holder: str
             f"{collection!r}; the run stops here and can be run again")
 
 
-def lock_collection(conn, collection: str, *, exclusive: bool, holder: str) -> None:
+def lock_collection(conn, collection: str, *, exclusive: bool, holder: str,
+                    lock_class: int = COLLECTION_LOCK_CLASS, other: str | None = None) -> None:
     """Take the collection lock on ``conn`` without waiting, or raise
-    :class:`CollectionBusyError`. ``holder`` names the run asking, for the message.
+    :class:`CollectionBusyError`. ``holder`` names the run asking, for the message;
+    ``lock_class`` and ``other`` (who holds it, for the message) serve
+    :func:`lock_ingestion`.
 
     The lock lives as long as the session: ``conn.close()`` releases it, a
     commit or a rollback does not.
     """
     with conn.cursor() as cur:
-        cur.execute(_LOCK_SQL[exclusive], (COLLECTION_LOCK_CLASS, collection))
+        cur.execute(_LOCK_SQL[exclusive], (lock_class, collection))
         (acquired,) = cur.fetchone()
     conn.commit()
     if acquired:
         return
-    if exclusive:
-        other = "an ingestion (or another sync-metadata run)"
-    else:
-        other = "a sync-metadata --write run"
-    holders, pids = _describe_holders(conn, collection)
+    if other is None:
+        other = ("an ingestion (or another sync-metadata run)" if exclusive
+                 else "a sync-metadata --write run")
+    holders, pids = _describe_holders(conn, collection, lock_class)
     raise CollectionBusyError(
         f"{holder}: {other} holds collection {collection!r} (vault advisory lock "
-        f"{COLLECTION_LOCK_CLASS}{'; ' + holders if holders else ''}); wait for it to end, then "
+        f"{lock_class}{'; ' + holders if holders else ''}); wait for it to end, then "
         "run again. If no such run is alive any more (a machine asleep, a lost network: the "
         "server keeps a dead session, and its lock, until its own TCP keepalive ends it), "
         "check that its process is gone, then end the session with the vault's admin role: "
         + (" ".join(f"SELECT pg_terminate_backend({pid});" for pid in pids)
            or "SELECT pg_terminate_backend(<pid>);"))
+
+
+#: Seconds :func:`lock_ingestion` waits for the run's own previous session to
+#: end once it asked the server to end it (``lock_ingestion``'s ``previous_session``).
+TAKEOVER_WAIT_ENV = "DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S"
+DEFAULT_TAKEOVER_WAIT_S = 10
+
+
+def takeover_wait_s(environ=None) -> float:
+    """``DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S``: a number of seconds > 0, else
+    ``ValueError`` naming the variable; unset is 10."""
+    environ = os.environ if environ is None else environ
+    raw = environ.get(TAKEOVER_WAIT_ENV)
+    if raw is None:
+        return float(DEFAULT_TAKEOVER_WAIT_S)
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        value = 0.0
+    if not value > 0 or value == float("inf"):
+        raise ValueError(f"{TAKEOVER_WAIT_ENV}={raw!r} is not a number of seconds > 0")
+    return value
+
+
+def session_identity(conn) -> tuple:
+    """``(pid, backend_start)`` of ``conn``'s server session: the pid alone may
+    be given to another session once this one is gone."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()")
+        (pid, started) = cur.fetchone()
+    conn.rollback()
+    return (pid, started)
+
+
+_TERMINATE_SQL = ("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                  "WHERE pid = %s AND backend_start = %s")
+_ALIVE_SQL = "SELECT count(*) FROM pg_stat_activity WHERE pid = %s AND backend_start = %s"
+
+
+def _end_previous_session(conn, previous: tuple, *, holder: str, collection: str) -> None:
+    """Ask the server to end session ``previous`` (``(pid, backend_start)``) and
+    wait, at most :func:`takeover_wait_s` seconds, until it is gone. A session
+    already gone is fine; a refusal (another role's session) or a session that
+    stays raises :class:`CollectionBusyError`."""
+    import time
+
+    pid = previous[0]
+    wait = takeover_wait_s()
+
+    def refusal(why: str) -> CollectionBusyError:
+        return CollectionBusyError(
+            f"{holder}: this run's previous vault session (pid {pid}) still holds collection "
+            f"{collection!r} (vault advisory lock {INGESTION_LOCK_CLASS}) and could not be "
+            f"ended ({why}); end it with the vault's admin role, SELECT "
+            f"pg_terminate_backend({pid});, then run load on the kept spools")
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute(_TERMINATE_SQL, previous)
+            row = cur.fetchone()
+        conn.rollback()
+    except psycopg2.Error as exc:
+        conn.rollback()
+        raise refusal(f"the server refused: {type(exc).__name__}: {str(exc).strip()}") from exc
+    if row is None or not row[0]:
+        return  # already gone between the holders query and now: its lock is free
+    deadline = time.monotonic() + wait
+    while True:
+        with conn.cursor() as cur:
+            cur.execute(_ALIVE_SQL, previous)
+            (alive,) = cur.fetchone()
+        conn.rollback()
+        if not alive:
+            return
+        if time.monotonic() >= deadline:
+            raise refusal(f"it did not end within {wait:g} s")
+        time.sleep(0.1)
+
+
+def lock_ingestion(conn, collection: str, *, holder: str,
+                   previous_session: tuple | None = None) -> None:
+    """Take, on ``conn``, what a run writing points of ``collection`` holds:
+    the collection lock SHARED (no sync-metadata --write beside it), then the
+    ingestion lock EXCLUSIVE (no second ingestion of the collection), without
+    waiting; :class:`CollectionBusyError` names the run holding either. Both
+    are session locks, released when ``conn`` closes.
+
+    ``previous_session``: ``(pid, backend_start)`` (:func:`session_identity`)
+    of the session this run held them on before it lost it (a Mac asleep, a
+    dropped link: the server keeps a dead session, and its locks, until its own
+    keepalive ends it). When that very session (pid and start, so never a later
+    session given the same pid) holds the ingestion lock, it is ended
+    (``pg_terminate_backend``, allowed for the same role) and the lock taken;
+    any other holder is refused as usual."""
+    lock_collection(conn, collection, exclusive=False, holder=holder)
+    try:
+        lock_collection(conn, collection, exclusive=True, holder=holder,
+                        lock_class=INGESTION_LOCK_CLASS, other="another ingestion")
+        return
+    except CollectionBusyError:
+        if previous_session is None or not any(
+                (row[0], row[5]) == tuple(previous_session)
+                for row in lock_holders(conn, collection, INGESTION_LOCK_CLASS)):
+            raise
+    _end_previous_session(conn, tuple(previous_session), holder=holder, collection=collection)
+    lock_collection(conn, collection, exclusive=True, holder=holder,
+                    lock_class=INGESTION_LOCK_CLASS, other="another ingestion")
+
+
+def check_ingestion_lock(conn, collection: str, *, holder: str) -> None:
+    """:func:`check_collection_lock` for both locks of :func:`lock_ingestion`."""
+    check_collection_lock(conn, collection, exclusive=False, holder=holder)
+    check_collection_lock(conn, collection, exclusive=True, holder=holder,
+                          lock_class=INGESTION_LOCK_CLASS)
 
 
 _HOLDERS_SQL = (
@@ -442,14 +569,14 @@ _HOLDERS_SQL = (
 )
 
 
-def lock_holders(conn, collection: str) -> list[tuple]:
+def lock_holders(conn, collection: str, lock_class: int = COLLECTION_LOCK_CLASS) -> list[tuple]:
     """The other sessions of this database holding the collection lock:
     ``(pid, mode, user, application, client address, session start)``. A role
     that may not read another role's session details gets ``None`` for them
     (``pg_stat_activity`` hides them); ``[]`` when the query itself fails."""
     try:
         with conn.cursor() as cur:
-            cur.execute(_HOLDERS_SQL, (COLLECTION_LOCK_CLASS, collection))
+            cur.execute(_HOLDERS_SQL, (lock_class, collection))
             rows = list(cur.fetchall())
         conn.rollback()
         return rows
@@ -461,9 +588,10 @@ def lock_holders(conn, collection: str) -> list[tuple]:
         return []
 
 
-def _describe_holders(conn, collection: str) -> tuple[str, list]:
-    """The holders of the collection lock, as text for a refusal, and their pids."""
-    rows = lock_holders(conn, collection)
+def _describe_holders(conn, collection: str,
+                      lock_class: int = COLLECTION_LOCK_CLASS) -> tuple[str, list]:
+    """The holders of the lock, as text for a refusal, and their pids."""
+    rows = lock_holders(conn, collection, lock_class)
     try:
         return _holder_text(rows), [row[0] for row in rows]
     except Exception:  # noqa: BLE001 — a description only: never mask the refusal
