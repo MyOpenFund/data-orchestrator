@@ -138,7 +138,12 @@ def prepare_collection(store: QdrantStore, collection: str, dim: int, *,
 
     - ``None``: ``store.ensure_collection(collection, dim)``, the call every
       single-vector run has always made (one unnamed cosine vector of ``dim``);
-      no payload index is created. Returns ``[]``.
+      then, while the collection holds no point (just created, or a first run
+      that stopped here), ``store.ensure_payload_indexes(collection)``, the
+      engine's default list: a search in ``auto`` mode uses the date intervals
+      only when ``date_start`` and ``date_end`` are indexed. The indexes of a
+      collection that holds points are never touched (``sync-metadata
+      --create-indexes``). Returns the indexes created now.
     - a ``CollectionLayout``: ``store.ensure_collection(collection, dim,
       layout=layout)`` (the hybrid collection, created or checked: named dense
       and sparse vectors, quantisation, on-disk settings), then
@@ -155,7 +160,7 @@ def prepare_collection(store: QdrantStore, collection: str, dim: int, *,
     try:
         if layout is None:
             store.ensure_collection(collection, dim)
-            return []
+            return [] if store.count(collection) else store.ensure_payload_indexes(collection)
         store.ensure_collection(collection, dim, layout=layout)
         return store.ensure_payload_indexes(collection, payload_indexes(layout), layout=layout)
     except CollectionMismatchError as exc:

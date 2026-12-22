@@ -868,7 +868,12 @@ payload indexes (`rag_engine.store.COMPANY_INDEXES`: `doc_id`,
 `entity_value`, `doc_type`, `sec_form`, `section`, `section_kind`,
 `language`, `date`, `date_start`, `date_end`, `accepted_at`, `year`), and
 `sync-metadata` reads and creates that list on any collection of named
-vectors (the list follows the collection, not `--corpus`). A `company-e5b-v2` that
+vectors (the list follows the collection, not `--corpus`). A new single-vector
+collection (one that holds no point yet) gets the engine's default list
+(`PAYLOAD_INDEXES`, `date_start` and `date_end` included: without them a
+search in `auto` mode filters on `date` alone and misses a document dated to
+a month or a year); one that holds points is left as it is, its missing
+indexes are created by `sync-metadata --create-indexes`. A `company-e5b-v2` that
 exists as one unnamed vector is refused (`CollectionMismatchError ...: use
 another --collection`), as is the single-vector path into a hybrid
 collection. The exhibit sections of a filing named by

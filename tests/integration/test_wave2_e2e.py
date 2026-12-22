@@ -4,6 +4,7 @@ import socket
 import psycopg2
 import pytest
 from qdrant_client import QdrantClient
+from rag_engine.schema import PAYLOAD_INDEXES
 
 from data_orchestrator import cli
 from data_orchestrator.routing import collection_name
@@ -82,6 +83,10 @@ def test_cli_vault_ingests_selection_and_records_state(
     assert done == ["doc-md", "doc-text"]
     client = QdrantClient(host=qdrant_addr[0], port=qdrant_addr[1])
     assert client.count(_coll()).count > 0
+    # The run created the collection: it has the engine's payload indexes, the two date
+    # ones included (a search in auto mode reads them to use the date intervals).
+    assert {f: i.data_type.value for f, i in
+            client.get_collection(_coll()).payload_schema.items()} == dict(PAYLOAD_INDEXES)
 
     with psycopg2.connect(clean_state) as conn2, conn2.cursor() as cur:
         cur.execute("SELECT tool, outcome, corpus, totals->>'docs_unsupported' FROM runs")

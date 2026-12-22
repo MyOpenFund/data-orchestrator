@@ -3,7 +3,7 @@ production runs) with an API key and a read-only key.
 
 The collection is built the way production was: documents ingested by the
 ``vault`` source, then turned back into payload schema v1 points (no
-interval, no precision, no kind) with the seven indexes of v1. The vault rows
+interval, no precision, no kind) with the seven indexes of v1 only. The vault rows
 are then corrected as the policy-dates backfill corrected them. The run must
 change the owned keys and nothing else, never touch a vector, never write
 ``rag_ingestions``, and find nothing to do the second time.
@@ -135,8 +135,9 @@ def _build(pg_url, addr, corpus_dir, tmp_path, monkeypatch):
     # Back to payload v1, as the 33,601 production points are; the v1 indexes.
     client.delete_payload(coll, keys=["date_start", "date_end", "date_precision", "date_kind"],
                           points=models.Filter(must=[]), wait=True)
-    for field, kind in V1_INDEXES:
-        client.create_payload_index(coll, field, field_schema=kind, wait=True)
+    for field in ("date_start", "date_end"):
+        client.delete_payload_index(coll, field, wait=True)
+    assert set(client.get_collection(coll).payload_schema) == {f for f, _ in V1_INDEXES}
     # A stale point of d-disagree left by an older ingestion that cut the
     # document into more chunks, with the date that ingestion had.
     (d_point,) = client.scroll(coll, scroll_filter=models.Filter(must=[models.FieldCondition(
