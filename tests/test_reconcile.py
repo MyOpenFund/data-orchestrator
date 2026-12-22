@@ -219,7 +219,14 @@ class Cursor:
             self._rows = []
             return
         if flat.startswith("SELECT count(*) FROM rag_ingestions"):
-            self._rows = [(sum(1 for r in self._conn.ledger if (r["chunk_count"] or 0) > 0),)]
+            self._rows = [(sum(1 for r in self._conn.ledger if (r["chunk_count"] or 0) > 0)
+                           + sum(self._conn.other_corpora.values()),)]
+            return
+        if flat.startswith("SELECT corpus, count(*) FROM rag_ingestions"):
+            assert params["collection"]
+            counts = {**({CORPUS: len(self._conn.ledger)} if self._conn.ledger else {}),
+                      **self._conn.other_corpora}
+            self._rows = sorted(counts.items())
             return
         if "FROM rag_ingestions r" in flat:
             assert params["collection"] == COLLECTION and params["corpus"] == CORPUS
@@ -248,6 +255,7 @@ class Conn:
     def __init__(self, ledger=(), *, other_ids=(), documents=None):
         self.ledger = list(ledger)
         self.other_ids = list(other_ids)
+        self.other_corpora = {}  # {corpus: documents the ledger records under it}
         self.documents = dict(documents or {})
         self.executed = []
         self.closed = False
@@ -356,6 +364,99 @@ def test_cli_default_csv_goes_to_the_state_dir(cli_env, tmp_path):
     assert cli.main(["reconcile", "--collection", COLLECTION]) == 0
     (path,) = (tmp_path / "state").glob(f"reconcile-{COLLECTION}-*.csv")
     assert path.read_text(encoding="utf-8").startswith("doc_id,class,")
+
+
+@pytest.mark.parametrize("recorded,said", [
+    ({"company": 3}, ["none of them an orphan of corpus", "company (3)", "run again with --corpus company"]),
+    ({"company": 3, "macro": 1}, ["company (3), macro (1)",
+                                  "run again with --corpus set to one of them"]),
+    ({}, ["records no document of this collection under any corpus"]),
+])
+def test_cli_a_corpus_the_ledger_does_not_record_is_no_clean_audit(
+        cli_env, capsys, tmp_path, monkeypatch, recorded, said):
+    """--corpus forgotten on the company collection: every point would be "elsewhere", no class
+    counted, a header-only CSV and exit 0 on a collection that may well have drifted."""
+    store, conn = cli_env
+    put(store, doc("gone", corpus="company") + doc("orph", corpus="company"))
+    conn.other_corpora = recorded
+    monkeypatch.setattr(rc, "scan_points", lambda *a, **k: pytest.fail("scanned"))
+    before = snapshot(store)
+    earlier = tmp_path / "earlier.csv"
+    earlier.write_text("the CSV of an earlier audit", encoding="utf-8")
+    assert cli.main(["reconcile", "--collection", COLLECTION]) == 1
+    assert cli.main(["reconcile", "--collection", COLLECTION, "--csv", str(earlier)]) == 1
+    captured = capsys.readouterr()
+    assert "error: fatal: UnrecordedCorpusError:" in captured.err
+    for text in [f"'{COLLECTION}'", f"'{CORPUS}'", *said]:
+        assert text in captured.err
+    assert "Done" not in captured.out
+    assert not list((tmp_path / "state").glob("*.csv"))
+    assert earlier.read_text(encoding="utf-8") == "the CSV of an earlier audit"
+    assert snapshot(store) == before and conn.closed
+
+
+@pytest.mark.parametrize("points", [
+    [{"doc_id": "old", "sha256": "aa"}],                        # no corpus key
+    [{"doc_id": "old", "corpus": CORPUS}],                      # another corpus's value
+    [{"corpus": CORPUS}, {"text": "neither key"}],              # no doc_id
+], ids=["no-corpus-key", "wrong-corpus-value", "no-doc-id"])
+def test_cli_points_the_audit_would_not_list_do_not_make_it_clean(cli_env, capsys, points):
+    """--corpus forgotten again: these points carry the default corpus or none, but their
+    document is recorded under company, or they name no document. No orphan would be listed."""
+    store, conn = cli_env
+    put(store, doc("a", corpus="company") + points)
+    conn.other_corpora, conn.other_ids = {"company": 2}, ["a", "old"]
+    assert cli.main(["reconcile", "--collection", COLLECTION]) == 1
+    assert "run again with --corpus company" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("page_size", ["1", "1000"])
+@pytest.mark.parametrize("corpus", [CORPUS, None, ""], ids=["corpus", "no-corpus-key", "empty"])
+@pytest.mark.parametrize("recorded", [{}, {"company": 1}], ids=["ledger-less", "mixed"])
+def test_cli_points_of_a_corpus_the_ledger_lost_are_listed_as_orphans(
+        cli_env, capsys, tmp_path, recorded, corpus, page_size):
+    """A lost ledger, a --no-vault run, or a mixed collection that lost the rows of one corpus:
+    the points are the corpus's own (or carry none), and only this audit lists them."""
+    store, conn = cli_env
+    # "bare" is read before the orphans: recorded under company, its points name no corpus.
+    put(store, doc("bare", corpus=None if recorded else corpus)
+        + doc("theirs", corpus="company" if recorded else corpus)
+        + doc("unk", corpus=corpus) + doc("del", corpus=corpus))
+    conn.other_corpora, conn.other_ids = recorded, ["bare", "theirs"] if recorded else []
+    conn.documents = {"del": DELETED}
+    out_csv = tmp_path / "r.csv"
+    assert cli.main(["reconcile", "--collection", COLLECTION, "--csv", str(out_csv),
+                     "--page-size", page_size]) == 3
+    assert "UnrecordedCorpusError" not in capsys.readouterr().err
+    with out_csv.open(encoding="utf-8") as fh:
+        listed = {r["doc_id"]: r["class"] for r in csv.DictReader(fh)}
+    assert listed == {"unk": rc.ORPHAN_UNKNOWN, "del": rc.ORPHAN_DELETED,
+                      **({} if recorded else dict.fromkeys(["bare", "theirs"],
+                                                           rc.ORPHAN_UNKNOWN))}
+
+
+def test_a_refused_key_while_looking_for_orphans_is_a_qdrant_auth_error(cli_env, capsys,
+                                                                        monkeypatch):
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    store, conn = cli_env
+    put(store, doc("a", corpus="company"))
+    conn.other_corpora = {"company": 1}
+
+    def refuse(*a, **k):
+        raise UnexpectedResponse(403, "Forbidden", b"denied", None)
+
+    monkeypatch.setattr(store.client, "scroll", refuse)
+    assert cli.main(["reconcile", "--collection", COLLECTION]) == 1
+    assert "error: fatal: QdrantAuthError:" in capsys.readouterr().err
+
+
+def test_cli_a_corpus_beside_others_in_the_ledger_is_audited(cli_env, capsys):
+    store, conn = cli_env
+    put(store, doc("a") + doc("theirs", corpus="company"))
+    conn.ledger, conn.other_corpora, conn.other_ids = [row("a")], {"company": 1}, ["theirs"]
+    assert cli.main(["reconcile", "--collection", COLLECTION]) == 0
+    assert "  points elsewhere   : 2 (other corpora)" in capsys.readouterr().out
 
 
 def test_cli_an_empty_qdrant_for_a_recorded_ledger_is_fatal(cli_env, capsys):

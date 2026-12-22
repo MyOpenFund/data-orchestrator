@@ -644,6 +644,41 @@ def test_the_pipeline_opens_a_new_vault_session_before_load(env, monkeypatch, ca
     assert [m[0] for m in env.conn.ingestions] == ["d1", "d2"]
 
 
+@pytest.mark.parametrize("options", [[], ["--collection", "company-e5b-v2-pilot", "--keep-spool"]],
+                         ids=["defaults", "options"])
+def test_the_pipeline_refused_before_load_names_the_kept_spools_and_the_load_to_run(
+        env, monkeypatch, capsys, options):
+    """The first session was lost during embed and another run took the ingestion lock: nothing
+    embedded is lost, and the command the refusal gives loads it."""
+    import shlex
+
+    _counting_sessions(env, monkeypatch)
+    real_run_pipeline = stages.run_pipeline
+
+    def another_run_takes_the_lock(*args, reconnect, **kwargs):
+        def lost_then_refused():
+            env.conn.lock_held, env.conn.lock_free = 0, False
+            return reconnect()
+        return real_run_pipeline(*args, reconnect=lost_then_refused, **kwargs)
+
+    monkeypatch.setattr(stages, "run_pipeline", another_run_takes_the_lock)
+    spool = env.tmp / "my spool"
+    rc = cli.main(["vault", "--corpus", "company", "--pipeline", "--out", str(env.work),
+                   "--spool", str(spool), *options])
+    err = capsys.readouterr().err
+    assert rc == 1 and "error: fatal (embed): CollectionBusyError:" in err
+    assert "holds collection" in err and "spools are kept" in err
+    assert sorted(p.name for p in spool.iterdir()) == ["d1.npz", "d2.npz"]
+    assert env.conn.ingestions == []
+    # Also in the row of the vault's runs table, which keeps the start of the message only.
+    assert "spools are kept" in env.reports[-1]["fatal"]
+    command = err.split("data-orchestrator ", 1)[1].split("`", 1)[0]
+    env.conn.lock_held, env.conn.lock_free = 1, True          # the other run ended
+    assert cli.main(shlex.split(command)) == 0, capsys.readouterr().err
+    assert [m[0] for m in env.conn.ingestions] == ["d1", "d2"]
+    assert len(list(spool.iterdir())) == (2 if options else 0)
+
+
 def test_the_pipeline_takes_out_and_spool(env):
     assert cli.main(["vault", "--corpus", "company", "--pipeline", "--out", str(env.work),
                      "--spool", str(env.spool), "--keep-spool"]) == 0

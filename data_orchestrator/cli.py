@@ -50,6 +50,7 @@ import argparse
 import json
 import logging
 import os
+import shlex
 import sys
 import time
 import uuid
@@ -1141,8 +1142,9 @@ def _reconcile(args, sync_flags: list[str]) -> int:
     and the vault's ``documents`` (``data_orchestrator.reconcile``). Nothing is
     written but the CSV; no run report. Exit 0 when nothing drifted, 3 when any
     drift class was found, 1 on a fatal error (the vault, Qdrant, a refused key,
-    a missing collection, a Qdrant holding none of a recorded collection), 2 on
-    a usage or configuration error."""
+    a missing collection, a Qdrant holding none of a recorded collection, a
+    collection with neither a ledger row nor an orphan of ``--corpus``), 2 on a
+    usage or configuration error."""
     from . import reconcile as rc
     from . import vault as vault_mod
     from .routing import ROUTING
@@ -1968,6 +1970,10 @@ def _run_pipeline(args, route, collection: str) -> int:
                  else state_dir() / "work" / f"{collection}-{stamp}.jsonl")
     spool_dir = (Path(args.spool).expanduser() if args.spool
                  else state_dir() / "spool" / collection)
+    load_command = shlex.join(
+        ["data-orchestrator", "load", "--work", str(work_path), "--spool", str(spool_dir)]
+        + (["--collection", collection] if args.collection else [])
+        + (["--keep-spool"] if args.keep_spool else []))
     session = {"conn": None, "identity": None}
     embedder = None
     reports: list = []
@@ -2017,8 +2023,14 @@ def _run_pipeline(args, route, collection: str) -> int:
         except Exception:  # noqa: BLE001 — the old session may already be gone
             pass
         conn = session["conn"] = vault_mod.connect()
-        vault_mod.lock_ingestion(conn, collection, holder="vault pipeline",
-                                 previous_session=session["identity"])
+        try:
+            vault_mod.lock_ingestion(conn, collection, holder="vault pipeline",
+                                     previous_session=session["identity"])
+        except vault_mod.CollectionBusyError as exc:
+            # First in the message: the runs row keeps its first FATAL_MAX_CHARS only.
+            raise vault_mod.CollectionBusyError(
+                "the run lost its locks during embed; the spools are kept: once the lock below "
+                f"is free, running load is enough: `{load_command}`. {exc}") from exc
         session["identity"] = vault_mod.session_identity(conn)
         vault_mod.require_contract_schema(conn)
         return (_load_ledger(vault_mod, conn, args, collection, identity),

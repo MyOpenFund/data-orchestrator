@@ -376,9 +376,11 @@ data-orchestrator load --work work.jsonl --spool spool
 route's section doc types (`A1`, the only one accepted). On one host,
 `vault --corpus company --pipeline` chains them (work list under
 `<state dir>/work/`, or `--out`; spool `<state dir>/spool/<collection>`, or
-`--spool`), the shared collection lock held on a vault session for plan and
-embed, then on a new session opened after embedding for load (a session
-rarely outlives hours of embedding on a laptop); it checks the collection's
+`--spool`), both locks of the collection (the shared one and the exclusive
+ingestion lock, "One ingestion of a collection at a time" below) held on one
+vault session from plan to load; only when that session no longer holds them
+once embedding is done (it rarely outlives hours of embedding on a laptop)
+does load take them again on a new session; it checks the collection's
 recorded identity (below) before the model is loaded. Plain `vault --corpus company` stays refused (exit 2), naming
 the stages.
 
@@ -465,8 +467,9 @@ the stages.
   **Any error before the record means not loaded**: no record, the spool is
   kept, the filing is named, and the next run loads it again (point ids are
   deterministic: loading twice changes nothing). A spool replaces every
-  point of its `doc_id`; a spool with no chunk removes them. The shared
-  collection lock is checked before each filing, as in an ingest run.
+  point of its `doc_id`; a spool with no chunk removes them. Both locks of the
+  collection (shared, and the exclusive ingestion lock) are checked before
+  each filing, as in an ingest run.
 
 **The collection records what its vectors depend on**: the dense model and
 the revision the embed host requested it at, the chunking profile and the BM25
@@ -1209,6 +1212,8 @@ during embed, ends that previous session on the server
 (`pg_terminate_backend` on its recorded pid and session start, so never a
 later session given the same pid; allowed for the same role, then waits at most `DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S` seconds, default 10, for
 it to go) if it still holds the ingestion lock, and never ends another run's.
+When another run holds one of the locks by then, the refusal says that the
+spools are kept and gives the `load` command that is enough once it ended.
 
 **A stale lock.** A run whose machine went to sleep or lost its network
 stops (see below), but the server does not know: it keeps that session, and
@@ -1362,7 +1367,7 @@ first, vectors byte-identical before and after, then production) is in
 ## Auditing Qdrant against the ledger (reconcile)
 
 ```bash
-data-orchestrator reconcile --collection central-bank-e5b-v1            # corpus central-bank
+data-orchestrator reconcile --collection central-bank-e5b-v1            # corpus central-bank, the default
 data-orchestrator reconcile --corpus company --collection company-e5b-v2
 ```
 
@@ -1400,6 +1405,16 @@ has one row per document of a class other than `ok` and `empty`: `doc_id`,
 `class`, `ledger_chunk_count`, `points`, `points_sha256`, `vault_sha256`,
 `points_corpus` (sets joined by `;`), `note`.
 
+**A corpus with nothing to audit is refused, not called clean.** When the
+collection holds points, `rag_ingestions` has no row of it for `--corpus`, and
+no point is an orphan of that corpus (`--corpus` forgotten on `company-e5b-v2`,
+say), every point would be left out and the audit would find no drift:
+`UnrecordedCorpusError`, exit 1, no CSV. The message names the corpora the
+ledger records for the collection and the `--corpus` to use, or says that it
+records none. Points of the corpus, or without a corpus, that the ledger does
+not record (a lost ledger, a `--no-vault` run, a mixed collection that lost the
+rows of one corpus) are listed as orphans, exit 3.
+
 Run beside an ingestion, the audit can see points written and not recorded
 yet (`orphan-live`, `count-mismatch`): run it again once the ingestion ended.
 
@@ -1409,7 +1424,8 @@ stderr; `1` a fatal error (the vault or Qdrant unreachable, a refused key, a
 collection that does not exist, or a Qdrant that holds no point of a
 collection the ledger records points in, `MissingPointsError`, [as for an
 ingestion](#the-write-protocol): an audit there would class every document
-`missing-in-qdrant`); `2` a usage or configuration error (`--write`, a flag of
+`missing-in-qdrant`; or a corpus with neither a ledger row nor an orphan in the
+collection, `UnrecordedCorpusError`); `2` a usage or configuration error (`--write`, a flag of
 the ingestion sources, `--page-size` below 1).
 
 ## Deploying with the documents contract
