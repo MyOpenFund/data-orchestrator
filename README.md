@@ -376,9 +376,11 @@ data-orchestrator load --work work.jsonl --spool spool
 route's section doc types (`A1`, the only one accepted). On one host,
 `vault --corpus company --pipeline` chains them (work list under
 `<state dir>/work/`, or `--out`; spool `<state dir>/spool/<collection>`, or
-`--spool`), the shared collection lock held on a vault session for plan and
-embed, then on a new session opened after embedding for load (a session
-rarely outlives hours of embedding on a laptop); it checks the collection's
+`--spool`), both locks of the collection (the shared one and the exclusive
+ingestion lock, "One ingestion of a collection at a time" below) held on one
+vault session from plan to load; only when that session no longer holds them
+once embedding is done (it rarely outlives hours of embedding on a laptop)
+does load take them again on a new session; it checks the collection's
 recorded identity (below) before the model is loaded. Plain `vault --corpus company` stays refused (exit 2), naming
 the stages.
 
@@ -465,8 +467,9 @@ the stages.
   **Any error before the record means not loaded**: no record, the spool is
   kept, the filing is named, and the next run loads it again (point ids are
   deterministic: loading twice changes nothing). A spool replaces every
-  point of its `doc_id`; a spool with no chunk removes them. The shared
-  collection lock is checked before each filing, as in an ingest run.
+  point of its `doc_id`; a spool with no chunk removes them. Both locks of the
+  collection (shared, and the exclusive ingestion lock) are checked before
+  each filing, as in an ingest run.
 
 **The collection records what its vectors depend on**: the dense model and
 the revision the embed host requested it at, the chunking profile and the BM25
