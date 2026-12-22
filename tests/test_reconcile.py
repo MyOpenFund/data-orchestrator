@@ -382,6 +382,66 @@ def test_cli_usage_errors(cli_env, capsys, extra, message):
     assert message in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("extra", [["--pipeline"], ["--out", "w.jsonl"], ["--work", "w.jsonl"],
+                                   ["--spool", "s"], ["--keep-spool"], ["--years", "2020-2021"]])
+def test_cli_stage_flags_are_refused(cli_env, capsys, extra):
+    assert cli.main(["reconcile", "--collection", COLLECTION, *extra]) == 2
+    assert extra[0] in capsys.readouterr().err
+
+
+def test_cli_an_unwritable_csv_fails_before_the_scan(cli_env, capsys, tmp_path, monkeypatch):
+    store, _conn = cli_env
+    scanned = []
+    monkeypatch.setattr(rc, "scan_points", lambda *a, **k: scanned.append(1) or ({}, 0))
+    target = tmp_path / "a-dir"
+    target.mkdir()
+    assert cli.main(["reconcile", "--collection", COLLECTION, "--csv", str(target)]) == 1
+    assert "error: fatal:" in capsys.readouterr().err and scanned == []
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_refused_key_during_the_scan_is_a_qdrant_auth_error(monkeypatch, status):
+    from qdrant_client.http.exceptions import UnexpectedResponse
+    from rag_engine.store import QdrantAuthError
+
+    store = make_store()
+
+    def refuse(*a, **k):
+        raise UnexpectedResponse(status, "Forbidden", b"denied", None)
+
+    monkeypatch.setattr(store.client, "scroll", refuse)
+    with pytest.raises(QdrantAuthError):
+        rc.scan_points(store, COLLECTION)
+
+
+def test_another_error_mentioning_not_found_is_not_a_missing_collection(monkeypatch):
+    from qdrant_client.http.exceptions import UnexpectedResponse
+    from rag_engine.store import MissingIndexError
+
+    store = make_store()
+
+    def strict(*a, **k):
+        raise UnexpectedResponse(400, "Bad Request", b"Index required but not found for x", None)
+
+    monkeypatch.setattr(store.client, "scroll", strict)
+    with pytest.raises(MissingIndexError):
+        rc.scan_points(store, COLLECTION)
+
+
+def test_a_missing_collection_on_a_server_is_a_sync_error(monkeypatch):
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    store = make_store()
+
+    def missing(*a, **k):
+        raise UnexpectedResponse(404, "Not Found", b"Not found: Collection `x` doesn't exist!",
+                                 None)
+
+    monkeypatch.setattr(store.client, "scroll", missing)
+    with pytest.raises(rc.SyncError, match="does not exist"):
+        rc.scan_points(store, COLLECTION)
+
+
 def test_sync_flags_are_still_refused_by_an_ingestion(capsys):
     assert cli.main(["vault", "--csv", "x.csv"]) == 2
     assert "only apply to" in capsys.readouterr().err

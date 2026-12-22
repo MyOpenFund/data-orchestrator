@@ -35,6 +35,7 @@ from typing import Callable, Iterable, Mapping, Sequence
 from rag_engine.store import MissingIndexError, QdrantAuthError
 
 from .sync_metadata import SyncError
+from .sync_metadata import _qdrant_error as _sync_qdrant_error
 
 #: Points read per scroll request (``--page-size``).
 DEFAULT_PAGE_SIZE = 1024
@@ -219,10 +220,14 @@ def orphan_rows(conn, corpus: str, doc_ids: Sequence[str]) -> dict[str, VaultDoc
 
 
 def _qdrant_error(exc: BaseException, collection: str) -> None:
+    """A refused key is rag-engine's ``QdrantAuthError``, a strict-mode refusal its
+    ``MissingIndexError`` (as for sync-metadata); a missing collection (HTTP 404
+    from a server, the ``ValueError`` of local mode) a :class:`SyncError`."""
     if isinstance(exc, (QdrantAuthError, MissingIndexError)):
         return
-    text = str(exc)
-    if "Not found" in text or "not found" in text or "doesn't exist" in text:
+    _sync_qdrant_error(exc, collection)
+    status = getattr(exc, "status_code", None)
+    if status == 404 or (isinstance(exc, ValueError) and "not found" in str(exc).lower()):
         raise SyncError(f"collection {collection!r} does not exist in this Qdrant") from exc
 
 
@@ -295,6 +300,17 @@ def run_reconcile(conn, store, *, corpus: str, collection: str, csv_path: Path,
     every document ``missing-in-qdrant``."""
     from . import vault as vault_mod
 
+    # The CSV is opened first: a path that cannot be written fails before the scan.
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    with csv_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
+        writer.writeheader()
+        fh.flush()
+        return _audit(conn, store, vault_mod, writer, corpus=corpus, collection=collection,
+                      page_size=page_size, on_progress=on_progress)
+
+
+def _audit(conn, store, vault_mod, writer, *, corpus, collection, page_size, on_progress):
     vault_mod.require_ledger_points(conn, store, collection)
     ledger = ledger_rows(conn, corpus, collection)
     others = other_corpus_ids(conn, corpus, collection)
@@ -311,15 +327,11 @@ def run_reconcile(conn, store, *, corpus: str, collection: str, csv_path: Path,
     stats.points_scanned = no_doc_id + sum(i.count for i in points.values())
     in_scope = {f.doc_id for f in findings}
     stats.other_corpus_points = sum(i.count for d, i in points.items() if d not in in_scope)
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    with csv_path.open("w", encoding="utf-8", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
-        writer.writeheader()
-        for f in findings:
-            stats.classes[f.cls] += 1
-            if f.cls not in QUIET_CLASSES:
-                writer.writerow(_csv_row(f))
-                stats.csv_rows += 1
+    for f in findings:
+        stats.classes[f.cls] += 1
+        if f.cls not in QUIET_CLASSES:
+            writer.writerow(_csv_row(f))
+            stats.csv_rows += 1
     return stats
 
 

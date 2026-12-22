@@ -1163,6 +1163,9 @@ def _reconcile(args, sync_flags: list[str]) -> int:
             ("--year-min", args.year_min is not None), ("--year-max", args.year_max is not None),
             ("--banks", args.banks is not None), ("--groups", args.groups is not None),
             ("--root", args.root is not None),
+            ("--pipeline", args.pipeline), ("--out", args.out is not None),
+            ("--work", args.work is not None), ("--spool", args.spool is not None),
+            ("--keep-spool", args.keep_spool), ("--years", args.years is not None),
         ) if given]
     if unsupported:
         print(f"error: {', '.join(unsupported)} not supported by reconcile (it audits the "
