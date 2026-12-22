@@ -382,6 +382,7 @@ def test_plan_selects_unindexed_a1_in_years():
         assert key not in first.payload
     assert first.payload["accepted_at"] == "2025-07-30T16:06:19-04:00"
     assert first.payload["date"] == "2025-07-30"
+    assert {w.collection for w in work} == {COLLECTION} and "collection" not in first.payload
 
 
 def test_plan_limit_caps_the_work_list():
@@ -419,6 +420,24 @@ def test_the_work_file_round_trips(tmp_path, corpus_root):
     stages.write_work(path, items)
     assert stages.read_work(path) == items
     assert len(path.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_read_work_takes_a_work_list_written_before_the_collection_field(tmp_path, corpus_root):
+    item = _item(corpus_root, "d1")
+    line = json.loads(item.to_json())
+    del line["collection"]
+    path = tmp_path / "work.jsonl"
+    path.write_text(json.dumps(line) + "\n", encoding="utf-8")
+    assert stages.read_work(path) == [item] and item.collection is None
+
+
+@pytest.mark.parametrize("value", ["", "  ", 3])
+def test_read_work_refuses_a_collection_that_is_no_name(tmp_path, corpus_root, value):
+    line = {**json.loads(_item(corpus_root, "d1").to_json()), "collection": value}
+    path = tmp_path / "work.jsonl"
+    path.write_text(json.dumps(line) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="line 1: collection"):
+        stages.read_work(path)
 
 
 def test_read_work_names_a_bad_line(tmp_path):

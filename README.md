@@ -385,9 +385,9 @@ the stages.
   restricted to the Markdown rows (`text/markdown`), the doc types and the year
   window (`--years YYYY-YYYY` or `YYYY`, or `--year-min` / `--year-max`), at
   most `--limit` filings, in `doc_id` order. It writes the **work list**
-  (JSON Lines: `doc_id`, `local_path`, `sections_path`, `payload`, `title`),
-  with paths relative to the corpus data root so the list travels with the
-  files. The payload is the vault row's ([Qdrant payload](#qdrant-payload));
+  (JSON Lines: `doc_id`, `local_path`, `sections_path`, `payload`, `title`,
+  `collection`), with paths relative to the corpus data root so the list travels
+  with the files. The payload is the vault row's ([Qdrant payload](#qdrant-payload));
   the title is the MCP's `filing_title` format, from the payload's `company`,
   `sec_form`, `period_of_report` and `date` (the filing date): `MICROSOFT CORP
   10-K for the period ended 2022-06-30, filed 2022-07-28` (`<company> <form>,
@@ -455,7 +455,11 @@ the stages.
   spool is deleted unless `--keep-spool` / `DATA_ORCHESTRATOR_KEEP_SPOOL`
   (a spool that cannot be deleted is named and counted,
   `spools_not_removed`, never a failure: the filing is in). A `--spool`
-  directory that does not exist is a usage error (exit 2).
+  directory that does not exist is a usage error (exit 2), as is a work list
+  planned for another collection (`--collection` forgotten on `load`, say: the
+  filings already in the default collection would be skipped and their spools
+  deleted). A work list written before `plan` recorded the collection is loaded
+  as before, with a warning that it was not checked.
   **Any error before the record means not loaded**: no record, the spool is
   kept, the filing is named, and the next run loads it again (point ids are
   deterministic: loading twice changes nothing). A spool replaces every

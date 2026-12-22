@@ -1473,6 +1473,23 @@ def _read_work_for(args) -> list | int:
     return items
 
 
+def _wrong_collection(args, items: list, collection: str) -> str | None:
+    """The usage error of a work list planned for another collection than load's, else
+    ``None``: its filings may already be in this one, and load would then delete their
+    spools unread. A work list written before plan recorded the collection cannot be
+    checked: said on stderr, and loaded."""
+    planned = {item.collection for item in items}
+    others = sorted(planned - {collection, None})
+    if others:
+        return (f"the work list {args.work} was planned for {', '.join(others)}, not for "
+                f"'{collection}': give load the same --collection as plan, or plan again")
+    if None in planned:
+        print(f"warning: the work list {args.work} does not name the collection it was planned "
+              f"for (written by an earlier version): loading into '{collection}' unchecked",
+              file=sys.stderr)
+    return None
+
+
 def _stage_progress(command: str, every: int):
     def on_progress(stats, item, status: str) -> None:
         if status == "error":
@@ -1763,6 +1780,10 @@ def _run_load(args, route, collection: str) -> int:
     items = _read_work_for(args)
     if isinstance(items, int):
         return items
+    err = _wrong_collection(args, items, collection)
+    if err is not None:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
     if not Path(args.spool).expanduser().is_dir():   # a mistyped --spool would load nothing, ok
         print(f"error: --spool {args.spool} does not exist or is not a directory",
               file=sys.stderr)

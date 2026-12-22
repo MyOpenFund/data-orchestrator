@@ -373,7 +373,8 @@ class WorkItem:
 
     ``local_path`` (the ``.md``) and ``sections_path`` (its sidecar) are relative to the corpus
     data root; ``payload`` is the metadata every point carries (the vault row's, as the vault
-    source builds it); ``title`` is the chunks' title (:func:`filing_title`).
+    source builds it); ``title`` is the chunks' title (:func:`filing_title`); ``collection`` is
+    the one the filing was selected for (``None``: a work list written before this field).
     """
 
     doc_id: str
@@ -381,19 +382,24 @@ class WorkItem:
     sections_path: str
     payload: dict
     title: str
+    collection: str | None = None
 
     def to_json(self) -> str:
         return json.dumps(dataclasses.asdict(self), ensure_ascii=False, sort_keys=True)
 
     @classmethod
     def from_dict(cls, data: Mapping) -> WorkItem:
-        missing = [f.name for f in dataclasses.fields(cls) if f.name not in data]
+        missing = [f.name for f in dataclasses.fields(cls)
+                   if f.name not in data and f.default is dataclasses.MISSING]
         if missing:
             raise ValueError(f"missing {', '.join(missing)}")
-        item = cls(**{f.name: data[f.name] for f in dataclasses.fields(cls)})
+        item = cls(**{f.name: data[f.name] for f in dataclasses.fields(cls) if f.name in data})
         for name in ("doc_id", "local_path", "sections_path", "title"):
             if not isinstance(getattr(item, name), str) or not getattr(item, name).strip():
                 raise ValueError(f"{name} must be a non-blank string")
+        if item.collection is not None and not (isinstance(item.collection, str)
+                                                and item.collection.strip()):
+            raise ValueError("collection must be a non-blank string, or absent")
         if not isinstance(item.payload, dict):
             raise ValueError("payload must be an object")
         return item
@@ -427,9 +433,9 @@ def filing_title_of(payload: Mapping) -> str:
     return filing_title(values["company"], values["sec_form"], period, filed)
 
 
-def row_to_work_item(row: Mapping, corpus: str) -> WorkItem:
-    """The work item of one vault selection row; ``ValueError`` (``BadLocalPath`` included)
-    saying why when it cannot be planned."""
+def row_to_work_item(row: Mapping, corpus: str, collection: str | None = None) -> WorkItem:
+    """The work item of one vault selection row, selected for ``collection``; ``ValueError``
+    (``BadLocalPath`` included) saying why when it cannot be planned."""
     local_path = (row.get("local_path") or "").rstrip(" \t\r\n")
     check_local_path(corpus, local_path)
     extra = row.get("extra") or {}
@@ -439,7 +445,7 @@ def row_to_work_item(row: Mapping, corpus: str) -> WorkItem:
     check_local_path(corpus, sections_path, field="sections_path")
     payload, _dropped = row_to_payload(row)
     return WorkItem(doc_id=row["doc_id"], local_path=local_path, sections_path=sections_path,
-                    payload=payload, title=filing_title_of(payload))
+                    payload=payload, title=filing_title_of(payload), collection=collection)
 
 
 #: The vault selection of the stages: the Markdown filings only.
@@ -471,7 +477,7 @@ def plan_work(conn, *, corpus: str, collection: str, doc_types: Sequence[str],
         for raw in cur:
             row = dict(zip(columns, raw))
             try:
-                work.append(row_to_work_item(row, corpus))
+                work.append(row_to_work_item(row, corpus, collection))
             except (ValueError, BadLocalPath) as exc:
                 refused.append((row["doc_id"], str(exc)))
                 continue
