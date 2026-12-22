@@ -235,3 +235,27 @@ def test_an_ingestion_beside_another_stops_before_any_write(
         holder.close()
     assert cli.main(["vault", "--corpus", "central-bank"]) == 0
     assert len(_ingested_doc_ids(qdrant_addr, coll)) == N_DOCS
+
+
+def test_a_new_session_takes_the_lock_from_the_run_s_own_previous_session(clean_pg):
+    """The pipeline's reconnect: the server still keeps the first session (and its locks)
+    after the client lost it; the new session ends that one, never another run's."""
+    from data_orchestrator import vault
+
+    previous, other, new = (psycopg2.connect(clean_pg) for _ in range(3))
+    try:
+        vault.lock_ingestion(previous, "zz-take", holder="vault pipeline")
+        pid = vault.backend_pid(previous)
+        with pytest.raises(vault.CollectionBusyError, match="another ingestion holds"):
+            vault.lock_ingestion(other, "zz-take", holder="load", previous_pid=pid + 1)
+        vault.lock_ingestion(new, "zz-take", holder="vault pipeline", previous_pid=pid)
+        vault.check_ingestion_lock(new, "zz-take", holder="vault pipeline")
+        with new.cursor() as cur:
+            cur.execute("SELECT count(*) FROM pg_stat_activity WHERE pid = %s", (pid,))
+            assert cur.fetchone()[0] == 0  # the previous session is gone
+        new.rollback()
+        with pytest.raises(vault.VaultSessionLost):
+            vault.check_ingestion_lock(previous, "zz-take", holder="vault pipeline")
+    finally:
+        for c in (previous, other, new):
+            c.close()

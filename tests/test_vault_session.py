@@ -224,7 +224,7 @@ def test_connect_names_the_session(monkeypatch):
 def test_every_vault_mode_ingestion_checks_the_lock_before_each_document(
         monkeypatch, tmp_path, argv):
     """The guard handed to run_ingest is the lock check of the run's own
-    session, in shared mode: removing that wiring must fail here."""
+    session, for both locks of vault.lock_ingestion: removing that wiring must fail here."""
     from data_orchestrator import cli
     from data_orchestrator.core import IngestStats
     from tests.test_cli_args import _fake_vault
@@ -305,3 +305,81 @@ def test_the_ingestion_lock_check_needs_both_locks():
                      (vault.INGESTION_LOCK_CLASS, "ExclusiveLock")]
     with pytest.raises(vault.VaultSessionLost, match="no longer holds"):
         vault.check_ingestion_lock(_Conn(held=0), "c", holder="load")
+
+
+class _TakeoverConn:
+    """The ingestion lock is held by ``holder_pid`` until it is terminated."""
+
+    def __init__(self, holder_pid, terminates=True, ends=True):
+        self.holder_pid, self.terminates, self.ends = holder_pid, terminates, ends
+        self.terminated, self.executed = False, []
+
+    def cursor(self):
+        conn = self
+
+        class C:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, params=None):
+                self.sql = " ".join(sql.split())
+                conn.executed.append((self.sql, params))
+                if "pg_terminate_backend" in self.sql and conn.terminates:
+                    conn.terminated = True
+
+            def fetchone(self):
+                if "pg_try_advisory_lock_shared" in self.sql:
+                    return (True,)
+                if "pg_try_advisory_lock(" in self.sql:
+                    return (conn.terminated and conn.ends,)
+                if "pg_terminate_backend" in self.sql:
+                    return (conn.terminates,)
+                if "FROM pg_stat_activity WHERE pid" in self.sql:
+                    return (0 if conn.terminated and conn.ends else 1,)
+                return None
+
+            def fetchall(self):
+                return [(conn.holder_pid, "ExclusiveLock", None, None, None, None)]
+
+        return C()
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+
+def test_a_new_session_ends_the_run_s_own_dead_session_that_still_holds_the_lock():
+    conn = _TakeoverConn(holder_pid=77)
+    vault.lock_ingestion(conn, "c", holder="vault pipeline", previous_pid=77)
+    assert ("SELECT pg_terminate_backend(%s)", (77,)) in conn.executed
+    assert conn.executed[-1][1] == (vault.INGESTION_LOCK_CLASS, "c")
+
+
+def test_another_holder_is_never_ended():
+    conn = _TakeoverConn(holder_pid=88)
+    with pytest.raises(vault.CollectionBusyError, match="another ingestion holds"):
+        vault.lock_ingestion(conn, "c", holder="vault pipeline", previous_pid=77)
+    assert not any("pg_terminate_backend" in sql for sql, _ in conn.executed)
+    with pytest.raises(vault.CollectionBusyError, match="another ingestion holds"):
+        vault.lock_ingestion(_TakeoverConn(holder_pid=77), "c", holder="load")  # no previous
+
+
+def test_a_previous_session_that_cannot_be_ended_is_named(monkeypatch):
+    with pytest.raises(vault.CollectionBusyError, match=r"previous vault session \(pid 77\).*server refused"):
+        vault.lock_ingestion(_TakeoverConn(77, terminates=False), "c", holder="p", previous_pid=77)
+    monkeypatch.setenv(vault.TAKEOVER_WAIT_ENV, "0.2")
+    with pytest.raises(vault.CollectionBusyError, match=r"did not end within 0.2 s"):
+        vault.lock_ingestion(_TakeoverConn(77, ends=False), "c", holder="p", previous_pid=77)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "x", "", "inf", "nan"])
+def test_a_bad_takeover_wait_is_refused(value):
+    with pytest.raises(ValueError, match="DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S"):
+        vault.takeover_wait_s({vault.TAKEOVER_WAIT_ENV: value})
+    assert vault.takeover_wait_s({}) == 10
+    assert vault.takeover_wait_s({vault.TAKEOVER_WAIT_ENV: " 2.5 "}) == 2.5

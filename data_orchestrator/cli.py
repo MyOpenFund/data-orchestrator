@@ -1941,8 +1941,9 @@ def _run_load(args, route, collection: str) -> int:
 
 def _run_pipeline(args, route, collection: str) -> int:
     """vault --corpus company --pipeline: plan, embed and load on this host, one report per
-    stage. The shared collection lock is held on a vault session for plan and embed, then on
-    a new one for load (``stages.run_pipeline``'s ``reconnect``)."""
+    stage. The locks of ``vault.lock_ingestion`` are held on a vault session for plan and
+    embed, and for load on the same one while it still holds them, else on a new one
+    (``stages.run_pipeline``'s ``reconnect``)."""
     from . import stages
     from . import vault as vault_mod
     from .routing import corpus_root
@@ -1956,13 +1957,18 @@ def _run_pipeline(args, route, collection: str) -> int:
     except stages.UnpinnedModelError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    try:   # read once load reconnects, hours later: a bad value is refused before any work
+        vault_mod.takeover_wait_s()
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     keep = args.keep_spool or knobs.keep_spool
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     work_path = (Path(args.out).expanduser() if args.out
                  else state_dir() / "work" / f"{collection}-{stamp}.jsonl")
     spool_dir = (Path(args.spool).expanduser() if args.spool
                  else state_dir() / "spool" / collection)
-    session = {"conn": None}
+    session = {"conn": None, "pid": None}
     embedder = None
     reports: list = []
     stage_started = {"plan": started_at}
@@ -1992,16 +1998,28 @@ def _run_pipeline(args, route, collection: str) -> int:
     refused_holder = {"refused": []}
 
     def reconnect():
-        """A new vault session for load: the first may not outlive hours of embedding (a Mac
-        asleep, the tailnet down). Both locks of vault.lock_ingestion are taken again on it."""
+        """The vault session for load. The first is kept while it still holds both locks of
+        vault.lock_ingestion: closing it would free the ingestion lock for another run to take
+        before this one takes it again. It may not outlive hours of embedding (a Mac asleep,
+        the tailnet down): then a new session takes both locks, ending the first one on the
+        server if that dead session still holds the ingestion lock."""
         old = session["conn"]
+        try:
+            vault_mod.check_ingestion_lock(old, collection, holder="vault pipeline")
+        except vault_mod.VaultSessionLost:
+            pass
+        else:
+            return (_load_ledger(vault_mod, old, args, collection, identity),
+                    _lock_guard(vault_mod, old, collection, "vault pipeline"))
         session["conn"] = None
         try:
             old.close()
         except Exception:  # noqa: BLE001 — the old session may already be gone
             pass
         conn = session["conn"] = vault_mod.connect()
-        vault_mod.lock_ingestion(conn, collection, holder="vault pipeline")
+        vault_mod.lock_ingestion(conn, collection, holder="vault pipeline",
+                                 previous_pid=session["pid"])
+        session["pid"] = vault_mod.backend_pid(conn)
         vault_mod.require_contract_schema(conn)
         return (_load_ledger(vault_mod, conn, args, collection, identity),
                 _lock_guard(vault_mod, conn, collection, "vault pipeline"))
@@ -2009,6 +2027,7 @@ def _run_pipeline(args, route, collection: str) -> int:
     try:
         conn = session["conn"] = vault_mod.connect()
         vault_mod.lock_ingestion(conn, collection, holder="vault pipeline")
+        session["pid"] = vault_mod.backend_pid(conn)
         vault_mod.require_contract_schema(conn)
         ledger = _load_ledger(vault_mod, conn, args, collection, identity)
         store = _stage_store(settings)

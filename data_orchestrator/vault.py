@@ -348,8 +348,9 @@ def _holds_points(store, collection: str) -> bool:
 # back). A Postgres session-level advisory lock on (COLLECTION_LOCK_CLASS,
 # hashtext(collection)), held by the vault connection of the run and released
 # when it closes (or when the process dies). Ingestion runs and sync-metadata
-# dry runs take it SHARED, so they never exclude each other; sync-metadata
-# --write takes it EXCLUSIVE.
+# dry runs take it SHARED, so this lock never makes them exclude each other
+# (the ingestion lock below does, between ingestions); sync-metadata --write
+# takes it EXCLUSIVE.
 # Diagnosis: SELECT * FROM pg_locks WHERE locktype = 'advisory' AND classid = 7468;
 #
 # Ingestion lock: every run that writes points of a collection (an ingestion
@@ -444,13 +445,92 @@ def lock_collection(conn, collection: str, *, exclusive: bool, holder: str,
            or "SELECT pg_terminate_backend(<pid>);"))
 
 
-def lock_ingestion(conn, collection: str, *, holder: str) -> None:
+#: Seconds :func:`lock_ingestion` waits for the run's own previous session to
+#: end once it asked the server to end it (``previous_pid``).
+TAKEOVER_WAIT_ENV = "DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S"
+DEFAULT_TAKEOVER_WAIT_S = 10
+
+
+def takeover_wait_s(environ=None) -> float:
+    """``DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S``: a number of seconds > 0, else
+    ``ValueError`` naming the variable; unset is 10."""
+    environ = os.environ if environ is None else environ
+    raw = environ.get(TAKEOVER_WAIT_ENV)
+    if raw is None:
+        return float(DEFAULT_TAKEOVER_WAIT_S)
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        value = 0.0
+    if not value > 0 or value == float("inf"):
+        raise ValueError(f"{TAKEOVER_WAIT_ENV}={raw!r} is not a number of seconds > 0")
+    return value
+
+
+def backend_pid(conn) -> int:
+    """The server process id of ``conn``'s session (``pg_backend_pid()``)."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_backend_pid()")
+        (pid,) = cur.fetchone()
+    conn.rollback()
+    return pid
+
+
+_ENDED_SQL = "SELECT count(*) FROM pg_stat_activity WHERE pid = %s"
+
+
+def _end_previous_session(conn, pid: int, *, holder: str, collection: str) -> None:
+    """Ask the server to end session ``pid`` and wait, at most
+    :func:`takeover_wait_s` seconds, until it is gone. Raise
+    :class:`CollectionBusyError` if the server refuses or the session stays."""
+    import time
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_terminate_backend(%s)", (pid,))
+        (ended,) = cur.fetchone()
+    conn.rollback()
+    deadline = time.monotonic() + takeover_wait_s()
+    while ended:
+        with conn.cursor() as cur:
+            cur.execute(_ENDED_SQL, (pid,))
+            (alive,) = cur.fetchone()
+        conn.rollback()
+        if not alive:
+            return
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    raise CollectionBusyError(
+        f"{holder}: this run's previous vault session (pid {pid}) still holds collection "
+        f"{collection!r} (vault advisory lock {INGESTION_LOCK_CLASS}) and could not be ended "
+        f"({'it did not end within ' + str(takeover_wait_s()) + ' s' if ended else 'the server refused'}); "
+        f"end it with the vault's admin role, SELECT pg_terminate_backend({pid});, then run "
+        "load on the kept spools")
+
+
+def lock_ingestion(conn, collection: str, *, holder: str,
+                   previous_pid: int | None = None) -> None:
     """Take, on ``conn``, what a run writing points of ``collection`` holds:
     the collection lock SHARED (no sync-metadata --write beside it), then the
     ingestion lock EXCLUSIVE (no second ingestion of the collection), without
     waiting; :class:`CollectionBusyError` names the run holding either. Both
-    are session locks, released when ``conn`` closes."""
+    are session locks, released when ``conn`` closes.
+
+    ``previous_pid``: the session this run held them on before it lost it (a
+    Mac asleep, a dropped link: the server keeps a dead session, and its locks,
+    until its own keepalive ends it). When that session is the one holding the
+    ingestion lock, it is ended (``pg_terminate_backend``, allowed for the
+    same role) and the lock taken; another holder is refused as usual."""
     lock_collection(conn, collection, exclusive=False, holder=holder)
+    try:
+        lock_collection(conn, collection, exclusive=True, holder=holder,
+                        lock_class=INGESTION_LOCK_CLASS, other="another ingestion")
+        return
+    except CollectionBusyError:
+        if previous_pid is None or previous_pid not in [
+                row[0] for row in lock_holders(conn, collection, INGESTION_LOCK_CLASS)]:
+            raise
+    _end_previous_session(conn, previous_pid, holder=holder, collection=collection)
     lock_collection(conn, collection, exclusive=True, holder=holder,
                     lock_class=INGESTION_LOCK_CLASS, other="another ingestion")
 

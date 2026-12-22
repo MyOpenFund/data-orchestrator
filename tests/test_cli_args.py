@@ -350,7 +350,9 @@ class _DispatchCursor:
         elif "pg_stat_activity" in sql:
             self._rows = []                        # vault.lock_holders: none visible
         elif "FROM pg_locks" in sql:
-            self._rows = [(1,)]                    # vault.check_collection_lock: still held
+            self._rows = [(self._conn.lock_held,)]  # vault.check_collection_lock: still held
+        elif "pg_backend_pid()" in sql:
+            self._rows = [(4242,)]                 # vault.backend_pid
         elif "count(*) FROM rag_ingestions" in sql:
             assert params == (self._conn.recorded_in,) or not self._conn.recorded
             self._rows = [(self._conn.recorded,)]  # vault.require_ledger_points
@@ -394,6 +396,7 @@ class _DispatchConn:
         self.rollbacks = 0
         self.closed = False
         self.lock_free = True         # the collection lock is not held by a sync-metadata run
+        self.lock_held = 1            # the run's session still holds its locks
         self.recorded = 0             # documents recorded with points in ``recorded_in``
         self.recorded_in = None
 
