@@ -7,7 +7,7 @@ layer** that sits between three systems, each owning one thing:
 |---|---|---|
 | **vault** (Postgres) | facts, document selection, ingestion state (`documents`, `rag_ingestions`) | reads the selection, writes the ingestion record |
 | **rag-engine** (library) | the RAG engine — chunking, embedding, point ids and payloads, Qdrant store | calls it once per document, never reimplements it |
-| **Qdrant** | the derived vector projection | writes to it, treats it as rebuildable from vault + corpus |
+| **Qdrant** | the derived vector projection | writes to it; rebuildable from vault + corpus by a full re-ingestion only, it does not follow later corrections ([caveats](#what-qdrant-does-not-follow-yet)) |
 
 > read whatever the vault says is new → hand it to rag-engine → land it in Qdrant
 
@@ -712,6 +712,32 @@ either: the document is not recorded, and the next run writes it again. A `recon
 (drift audit + soft-deleted cleanup) is a specified future addition, not
 built here.
 
+### What Qdrant does not follow yet
+
+The ledger and the collection agree on *which* documents were ingested; they
+do not keep Qdrant in step with what changes in the vault afterwards. Until
+the fix of RAG chantier 2 (sha256 in `rag_ingestions`, re-selection on a
+changed sha256, delete before re-upsert):
+
+- **A recorded document is never offered again.** Selection is an anti-join
+  on `rag_ingestions (corpus, doc_id, collection)`, which stores no sha256: a
+  corrected or reconverted file keeps its old points. Only the date metadata
+  can be aligned afterwards (`sync-metadata`).
+- **`ingest_document` is append-only.** The `vault` and `cb_corpus` sources
+  write through `rag_engine.ingest.ingest_document`, which only upserts: when
+  a document is ingested again and now cuts into fewer chunks, the points of
+  the old chunks beyond the new ones stay in the collection. The company
+  `load` stage is different: `rag_engine.spool.load_spool` deletes the
+  document's other points after the upsert.
+- **A deleted document stays searchable.** Nothing deletes points when the
+  vault sets `deleted_at` or a `documents` row goes. `sync-metadata` reports
+  such a document as `missing-in-vault`, and a ledger document with no point
+  as `missing-in-qdrant`; either makes it exit 3
+  ([its exit codes](#correcting-dates-in-qdrant-sync-metadata)).
+
+To rebuild a collection that has drifted, drop it, delete its ledger rows
+(the SQL below) and ingest again.
+
 `rag_ingestions` names a collection, not the Qdrant that holds it. So before
 their first write the `vault` source, `load` and `--pipeline` compare the two:
 when the ledger records documents with points in the collection and this Qdrant
@@ -1236,6 +1262,11 @@ Each ledger document gets one action:
 | `missing-in-qdrant` | recorded in `rag_ingestions`, no point in the collection | nothing |
 | `missing-in-vault` | no `documents` row, or the row has `deleted_at` set | nothing (its points are left as they are) |
 
+`missing-in-qdrant` and `missing-in-vault` are drift that `sync-metadata`
+does not correct: a run that finds any exits 3, dry run or `--write`, with a
+`warning: drift between rag_ingestions and Qdrant …` line on stderr that
+gives both counts ([what Qdrant does not follow yet](#what-qdrant-does-not-follow-yet)).
+
 The CSV has one row per document and differing key: `doc_id`, `action`,
 `field`, `qdrant_value`, `vault_value`, `note` (a value is empty when the key
 is absent, a string as it is, anything else as JSON; when the points of a
@@ -1285,7 +1316,10 @@ written` instead of `documents to write`, and lists the indexes it created.
 document whose points disagree, and for one whose point count changed between
 the read and the write (an ingestion that did not take the lock).
 
-**Exit codes**: `0` the run reached its end (dry run or write); `1` a fatal
+**Exit codes**: `0` the run reached its end (dry run or write) and found no
+drift; `3` it reached its end and found `missing-in-qdrant` or
+`missing-in-vault` documents (the corrections of the others are written all
+the same with `--write`); `1` a fatal
 error, said as `error: fatal: <Type>: <message>` with what to do: the vault
 or Qdrant unreachable, a refused key (`QdrantAuthError`, with which key the
 step needs), the collection lock held (`CollectionBusyError`), a collection

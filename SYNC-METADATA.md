@@ -409,7 +409,7 @@ and `year` on 13):
 | line | expected | why |
 |---|---|---|
 | `documents` | the number of `rag_ingestions` rows of `central-bank-e5b-v1`, at most 2,566 | the ledger is the list |
-| `missing-in-qdrant`, `missing-in-vault` | 0 | `rag_ingestions ⊆ Qdrant`; no policy-core row is deleted. Anything else: read those CSV rows before going on |
+| `missing-in-qdrant`, `missing-in-vault` | 0 | `rag_ingestions ⊆ Qdrant`; no policy-core row is deleted. Anything else makes the run exit 3: read those CSV rows before going on |
 | `undated` | 3, with nothing to write | the three Bank of Canada E1 index pages, the only policy-core rows left without a date: no `date`, no interval, no kind |
 | `unchanged` | 0 | no point has `date_start` / `date_end` yet |
 | `updated`, `documents to write` | every dated document: the documents minus the undated ones, about 2,563 | each one gains its interval |
