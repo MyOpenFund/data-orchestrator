@@ -382,6 +382,7 @@ def test_plan_selects_unindexed_a1_in_years():
         assert key not in first.payload
     assert first.payload["accepted_at"] == "2025-07-30T16:06:19-04:00"
     assert first.payload["date"] == "2025-07-30"
+    assert {w.collection for w in work} == {COLLECTION} and "collection" not in first.payload
 
 
 def test_plan_limit_caps_the_work_list():
@@ -419,6 +420,24 @@ def test_the_work_file_round_trips(tmp_path, corpus_root):
     stages.write_work(path, items)
     assert stages.read_work(path) == items
     assert len(path.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_read_work_takes_a_work_list_written_before_the_collection_field(tmp_path, corpus_root):
+    item = _item(corpus_root, "d1")
+    line = json.loads(item.to_json())
+    del line["collection"]
+    path = tmp_path / "work.jsonl"
+    path.write_text(json.dumps(line) + "\n", encoding="utf-8")
+    assert stages.read_work(path) == [item] and item.collection is None
+
+
+@pytest.mark.parametrize("value", ["", "  ", 3])
+def test_read_work_refuses_a_collection_that_is_no_name(tmp_path, corpus_root, value):
+    line = {**json.loads(_item(corpus_root, "d1").to_json()), "collection": value}
+    path = tmp_path / "work.jsonl"
+    path.write_text(json.dumps(line) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="line 1: collection"):
+        stages.read_work(path)
 
 
 def test_read_work_names_a_bad_line(tmp_path):
@@ -605,6 +624,101 @@ def test_embed_re_embeds_a_filing_converted_again(corpus_root, spool_dir):
     assert embedder.calls
     points, _ = read_spool(stages.spool_path(spool_dir, "d1"))
     assert {p["sha256"] for p in points.payloads} == {new_sha}
+
+
+def _payloads(spool_dir, doc_id="d1"):
+    return read_spool(stages.spool_path(spool_dir, doc_id))[0].payloads
+
+
+@pytest.mark.parametrize("before,after,key,value", [
+    ({}, {"date": "2025-08-14"}, "date", "2025-08-14"),
+    ({}, {"company": "CONTOSO HOLDINGS INC"}, "company", "CONTOSO HOLDINGS INC"),
+    ({}, {"accepted_at": "2025-07-30T16:06:19-04:00"}, "accepted_at", "2025-07-30T16:06:19-04:00"),
+    ({"accepted_at": "2025-07-30T16:06:19-04:00"}, {}, "accepted_at", None),      # withdrawn
+    ({"notes": [{"seq": 1}]}, {"notes": [{"seq": 2}]}, "notes", [{"seq": 2}]),
+], ids=["date", "company", "added", "withdrawn", "nested"])
+def test_embed_re_embeds_a_filing_whose_metadata_was_corrected(corpus_root, spool_dir, before,
+                                                               after, key, value):
+    """Same Markdown, another payload in the work item (the vault corrected the row, plan ran
+    again): the spool's points, and the title embedded with their text, are the old ones."""
+    _embed([_item(corpus_root, "d1", **before)], corpus_root, spool_dir)
+    item = _item(corpus_root, "d1", **after)
+    embedder = _fake()
+    stats = _embed([item], corpus_root, spool_dir, embedder=embedder)
+    assert (stats.docs_skipped, stats.docs_done, stats.spools_rewritten) == (0, 1, 1)
+    assert embedder.calls
+    assert all(p.get(key) == value for p in _payloads(spool_dir))
+    assert all(p["context"].startswith(item.title) for p in _payloads(spool_dir))
+
+
+def test_embed_keeps_a_spool_whose_payload_differs_only_in_form(tmp_path, corpus_root, spool_dir,
+                                                                store):
+    """The work list of a later plan, for a row nobody corrected: other key order (nested too),
+    a null where the key was absent and the reverse, another ``source_url`` (each section's
+    points carry their own). Nothing is embedded again, and the spool loads."""
+    sources = {"seq": 1, "type": "10-K", "url": PRIMARY_URL}
+    old = _item(corpus_root, "d1", ticker=None, primary=sources, source_url=PRIMARY_URL)
+    _embed([old], corpus_root, spool_dir)
+    path = stages.spool_path(spool_dir, "d1")
+    assert _payloads(spool_dir)[0]["ticker"] is None        # a null stored on the points
+    payload = {k: v for k, v in reversed(old.payload.items()) if k != "ticker"}
+    payload.update(primary=dict(reversed(sources.items())), accepted_at=None,
+                   source_url="https://www.sec.gov/another-index.htm")
+    work = tmp_path / "work.jsonl"
+    stages.write_work(work, [dataclasses.replace(old, payload=payload)])
+    before = path.stat().st_mtime_ns
+    embedder = _fake()
+    stats = _embed(stages.read_work(work), corpus_root, spool_dir, embedder=embedder)
+    assert (stats.docs_skipped, stats.docs_done, embedder.calls) == (1, 0, [])
+    assert path.stat().st_mtime_ns == before
+    loaded = _load(stages.read_work(work), spool_dir, store, MemoryLedger())
+    assert (loaded.docs_done, loaded.docs_failed) == (1, 0)
+
+
+def _sidecar_sha256(root: Path, item) -> str:
+    return hashlib.sha256((root / item.sections_path).read_bytes()).hexdigest()
+
+
+def _item_with_sidecar_hash(root, doc_id="d1", **over):
+    """An item whose row names its sidecar's hash, as company-corpus writes it."""
+    item = _item(root, doc_id, **over)
+    item.payload["sections_sha256"] = _sidecar_sha256(root, item)
+    return item
+
+
+def _merge_item_4_into_item_1(root, item):
+    """The same Markdown with another sidecar: Item 1 swallows Item 4 (it still tiles)."""
+    path = root / item.sections_path
+    data = json.loads(path.read_text(encoding="utf-8"))
+    first, second = data["sections"][:2]
+    first["end"] = second["end"]
+    del data["sections"][1]
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_embed_fails_a_filing_whose_sidecar_is_not_the_one_its_row_names(corpus_root, spool_dir):
+    ok, stale = _item_with_sidecar_hash(corpus_root, "d1"), _item_with_sidecar_hash(corpus_root,
+                                                                                    "d2")
+    _merge_item_4_into_item_1(corpus_root, stale)
+    named, found = stale.payload["sections_sha256"], _sidecar_sha256(corpus_root, stale)
+    stats = _embed([stale, ok], corpus_root, spool_dir)
+    assert (stats.docs_done, stats.docs_failed) == (1, 1)
+    (doc_id, message), = stats.errors
+    assert doc_id == "d2" and "sidecar" in message and named in message and found in message
+    assert not stages.spool_path(spool_dir, "d2").exists()
+    assert {p["section"] for p in _payloads(spool_dir)} == {"Item 1", "Item 4", "Item 7"}
+
+
+def test_embed_re_embeds_a_filing_whose_sidecar_was_redone(corpus_root, spool_dir):
+    """Same Markdown, a corrected sidecar (another ``sections_sha256`` in the work item)."""
+    old = _item(corpus_root, "d1")
+    _merge_item_4_into_item_1(corpus_root, old)
+    old.payload["sections_sha256"] = _sidecar_sha256(corpus_root, old)
+    _embed([old], corpus_root, spool_dir)
+    assert {p["section"] for p in _payloads(spool_dir)} == {"Item 1", "Item 7"}
+    stats = _embed([_item_with_sidecar_hash(corpus_root)], corpus_root, spool_dir)
+    assert (stats.docs_skipped, stats.spools_rewritten) == (0, 1)
+    assert {p["section"] for p in _payloads(spool_dir)} == {"Item 1", "Item 4", "Item 7"}
 
 
 def test_embed_rewrites_an_empty_spool_it_cannot_check(corpus_root, spool_dir):
@@ -1120,6 +1234,25 @@ def test_load_refuses_a_spool_of_another_markdown(corpus_root, spool_dir, store)
     assert ledger.marks == []
     assert stages.spool_path(spool_dir, "d1").exists()
     assert _points(store) == []
+
+
+@pytest.mark.parametrize("over,keys", [
+    ({"date": "2025-08-14", "company": "CONTOSO HOLDINGS INC"}, "company, date"),
+    ({"sections_sha256": "2" * 64}, "sections_sha256"),
+])
+def test_load_refuses_a_spool_of_other_metadata(corpus_root, spool_dir, store, over, keys):
+    """A spool embedded before the row was corrected, or its sidecar redone (planned again,
+    not embedded again): refused by name, not loaded, not marked, kept."""
+    embedded = _item_with_sidecar_hash(corpus_root)
+    _embed([embedded], corpus_root, spool_dir)
+    ledger = MemoryLedger()
+    item = dataclasses.replace(embedded, payload={**embedded.payload, **over})
+    stats = _load([item], spool_dir, store, ledger)
+    assert (stats.docs_done, stats.docs_failed) == (0, 1)
+    message = stats.errors[0][1]
+    assert "identity" in message and f"{keys} differ" in message and "embed again" in message
+    assert ledger.marks == [] and _points(store) == []
+    assert stages.spool_path(spool_dir, "d1").exists()
 
 
 def test_the_identity_is_recorded_only_once_a_spool_matches_it(corpus_root, spool_dir, store):

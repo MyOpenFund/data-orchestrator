@@ -70,6 +70,7 @@ def _cb_run_code(root):
         core.build_embedder = lambda settings: FakeEmbedder(
             ModelSpec("fake", 8, "passage: ", "query: "))
         QdrantStore.ensure_collection = lambda self, name, dim: None
+        QdrantStore.count = lambda self, name: 1  # not a new collection: no index to create
         sys.exit(cli.main(["cb_corpus", "--no-vault", "--root", {str(root)!r}]))
     """
 

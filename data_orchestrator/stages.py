@@ -13,8 +13,9 @@ reaches neither the vault nor Qdrant:
    (dense and sparse) and writes **one spool file per filing**
    (``rag_engine.spool.write_spool``). It needs the Markdown, the sidecars and the work list
    only: no vault, no Qdrant. A filing whose spool exists and reads cleanly, for the same model,
-   chunking and sparse parameters, is skipped; a spool that fails to read (a killed process) or
-   was made with other parameters is rewritten. A filing the coverage gate refuses
+   chunking and sparse parameters and the same payload (:func:`payload_differences`), is skipped;
+   a spool that fails to read (a killed process) or was made with another of these is rewritten.
+   A filing the coverage gate refuses
    (``rag_engine.coverage.CoverageError``) gets no spool and is counted apart
    (``docs_refused_coverage``), named.
 3. :func:`load_work` upserts each spool (``rag_engine.spool.load_spool``), then records the
@@ -53,6 +54,7 @@ from typing import Any
 from rag_engine.chunking import ChunkingOptions
 from rag_engine.config import Settings
 from rag_engine.coverage import CoverageError
+from rag_engine.schema import DERIVED_KEYS, RESERVED_KEYS
 from rag_engine.sections import Section, section_points
 from rag_engine.spool import SpoolError, load_spool, read_spool, write_spool
 from rag_engine.store import CollectionLayout, QdrantAuthError
@@ -371,7 +373,8 @@ class WorkItem:
 
     ``local_path`` (the ``.md``) and ``sections_path`` (its sidecar) are relative to the corpus
     data root; ``payload`` is the metadata every point carries (the vault row's, as the vault
-    source builds it); ``title`` is the chunks' title (:func:`filing_title`).
+    source builds it); ``title`` is the chunks' title (:func:`filing_title`); ``collection`` is
+    the one the filing was selected for (``None``: a work list written before this field).
     """
 
     doc_id: str
@@ -379,19 +382,24 @@ class WorkItem:
     sections_path: str
     payload: dict
     title: str
+    collection: str | None = None
 
     def to_json(self) -> str:
         return json.dumps(dataclasses.asdict(self), ensure_ascii=False, sort_keys=True)
 
     @classmethod
     def from_dict(cls, data: Mapping) -> WorkItem:
-        missing = [f.name for f in dataclasses.fields(cls) if f.name not in data]
+        missing = [f.name for f in dataclasses.fields(cls)
+                   if f.name not in data and f.default is dataclasses.MISSING]
         if missing:
             raise ValueError(f"missing {', '.join(missing)}")
-        item = cls(**{f.name: data[f.name] for f in dataclasses.fields(cls)})
+        item = cls(**{f.name: data[f.name] for f in dataclasses.fields(cls) if f.name in data})
         for name in ("doc_id", "local_path", "sections_path", "title"):
             if not isinstance(getattr(item, name), str) or not getattr(item, name).strip():
                 raise ValueError(f"{name} must be a non-blank string")
+        if item.collection is not None and not (isinstance(item.collection, str)
+                                                and item.collection.strip()):
+            raise ValueError("collection must be a non-blank string, or absent")
         if not isinstance(item.payload, dict):
             raise ValueError("payload must be an object")
         return item
@@ -425,9 +433,9 @@ def filing_title_of(payload: Mapping) -> str:
     return filing_title(values["company"], values["sec_form"], period, filed)
 
 
-def row_to_work_item(row: Mapping, corpus: str) -> WorkItem:
-    """The work item of one vault selection row; ``ValueError`` (``BadLocalPath`` included)
-    saying why when it cannot be planned."""
+def row_to_work_item(row: Mapping, corpus: str, collection: str | None = None) -> WorkItem:
+    """The work item of one vault selection row, selected for ``collection``; ``ValueError``
+    (``BadLocalPath`` included) saying why when it cannot be planned."""
     local_path = (row.get("local_path") or "").rstrip(" \t\r\n")
     check_local_path(corpus, local_path)
     extra = row.get("extra") or {}
@@ -437,7 +445,7 @@ def row_to_work_item(row: Mapping, corpus: str) -> WorkItem:
     check_local_path(corpus, sections_path, field="sections_path")
     payload, _dropped = row_to_payload(row)
     return WorkItem(doc_id=row["doc_id"], local_path=local_path, sections_path=sections_path,
-                    payload=payload, title=filing_title_of(payload))
+                    payload=payload, title=filing_title_of(payload), collection=collection)
 
 
 #: The vault selection of the stages: the Markdown filings only.
@@ -469,7 +477,7 @@ def plan_work(conn, *, corpus: str, collection: str, doc_types: Sequence[str],
         for raw in cur:
             row = dict(zip(columns, raw))
             try:
-                work.append(row_to_work_item(row, corpus))
+                work.append(row_to_work_item(row, corpus, collection))
             except (ValueError, BadLocalPath) as exc:
                 refused.append((row["doc_id"], str(exc)))
                 continue
@@ -687,9 +695,10 @@ def _section_url(path: Path, raw: Mapping, urls: Mapping[str, str | None]) -> st
     return urls[name]
 
 
-def read_sections(path: Path) -> list[Section]:
+def read_sections(path: Path, sha256: str | None = None) -> list[Section]:
     """The sections of a sidecar (``<doc_id>.sections.json``, schema 1); ``ValueError`` naming
-    the file when it is not one.
+    the file when it is not one, or when its bytes do not hash to ``sha256`` (the row's
+    ``sections_sha256``, when it has one): a stale sidecar can tile the Markdown all the same.
 
     Each section's ``url`` is the ``url`` of its ``source`` in the sidecar's ``sources``
     inventory (``rag_engine.sections.Section.url``: the ``source_url`` of its points, spec
@@ -697,8 +706,14 @@ def read_sections(path: Path) -> list[Section]:
     without ``source``, or whose source has an empty url (a part of a split complete
     submission, before ~2001), has none: its points keep the row's ``source_url``. A
     ``source`` missing from ``sources`` is a ``ValueError``."""
+    raw_bytes = path.read_bytes()
+    if sha256 is not None:
+        found = hashlib.sha256(raw_bytes).hexdigest()
+        if found != str(sha256).lower():
+            raise ValueError(f"sidecar {path}: its sha256 is {found}, the work item names {sha256} "
+                             "(redone since plan? plan again)")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(raw_bytes.decode("utf-8"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"sidecar {path} is not JSON: {exc}") from exc
     if not isinstance(data, dict) or data.get("schema") != SIDECAR_SCHEMA:
@@ -756,19 +771,40 @@ def _skip_predicate(skip: Sequence[str]) -> Callable[[Section], bool]:
     return lambda section: section.kind == "exhibit" and is_skipped_section(section.name, skip)
 
 
-def _matching_spool(path: Path, expected: Mapping, sha256: str | None = None):
+#: The payload keys never compared between a work item and its spool: the ones the engine
+#: writes or derives itself, and ``source_url`` (a section's points carry its own document's).
+_NOT_COMPARED = frozenset({*RESERVED_KEYS, *DERIVED_KEYS, "source_url"})
+
+
+def payload_differences(item: WorkItem, points) -> list[str]:
+    """The keys whose value on a point of the item's spool is not the item's, sorted: the row
+    was corrected in the vault after the filing was embedded (a date, a name, the
+    ``sha256`` of the Markdown, the ``sections_sha256`` of the sidecar, a key added or withdrawn).
+    Neither the order of the keys nor a null in place of an absent key is a difference."""
+    def compared(payload: Mapping) -> dict:
+        return {k: v for k, v in payload.items() if v is not None and k not in _NOT_COMPARED}
+
+    wanted = compared(item.payload)
+    differ: set[str] = set()
+    for payload in points.payloads:
+        stored = compared(payload)
+        if stored != wanted:
+            differ.update(k for k in {*stored, *wanted} if stored.get(k) != wanted.get(k))
+    return sorted(differ)
+
+
+def _matching_spool(path: Path, expected: Mapping, item: WorkItem):
     """The points of the spool at ``path`` when it reads, its meta has ``expected``'s values
-    and, given a ``sha256`` (the work item's: the Markdown's), its points carry that
-    ``sha256``; else ``None``. A spool with no point carries no payload to compare: with a
-    ``sha256`` it does not match (rewriting it is cheap: nothing to encode)."""
+    and its points carry the item's payload (:func:`payload_differences`); else ``None``. A
+    spool with no point carries no payload to compare: it does not match (rewriting it is
+    cheap: nothing to encode)."""
     try:
         points, meta = read_spool(path)
     except SpoolError:
         return None
     if not all(meta.get(key) == value for key, value in expected.items()):
         return None
-    if sha256 is not None and (not points.payloads
-                               or any(p.get("sha256") != sha256 for p in points.payloads)):
+    if not points.payloads or payload_differences(item, points):
         return None
     return points
 
@@ -816,18 +852,18 @@ def embed_work(
     ``CollectionLayout()``). Per filing:
 
     - a spool that reads cleanly with the same identity (doc_id, model, revision, chunking,
-      sparse parameters) and, when the item has one, the same ``sha256`` on its points (the
-      Markdown's: a filing converted again is embedded again) is kept (``docs_skipped``), with
-      no encoder call;
+      sparse parameters) and the item's payload on its points (:func:`payload_differences`: a
+      filing converted again, or whose row was corrected, is embedded again) is kept
+      (``docs_skipped``), with no encoder call;
     - an unreadable or stale spool is written again (``spools_rewritten``);
     - a ``CoverageError`` counts in ``docs_refused_coverage`` (named in ``refused_coverage``),
       writes no spool and removes a stale one (``spools_removed``); it is written whole (doc_id, section, every
       lost line) to :data:`COVERAGE_REFUSALS_FILE` in ``spool_dir`` (``refused_coverage_file``;
       a write that fails is named in ``refusals_not_written`` and the run goes on);
     - any other error (a missing file, a sidecar that does not tile the Markdown, a path the
-      contract refuses, a Markdown whose bytes do not hash to the item's ``sha256``) counts in
-      ``docs_failed``, named in ``errors``, and removes the filing's stale spool
-      (``spools_removed``); the run goes on.
+      contract refuses, a Markdown or a sidecar whose bytes do not hash to the item's ``sha256``
+      or ``sections_sha256``) counts in ``docs_failed``, named in ``errors``, and removes the
+      filing's stale spool (``spools_removed``); the run goes on.
 
     Only a spool that did not match is ever removed: a kept one is skipped before any file of
     the filing is read. A removal that fails (``OSError``) is named in the filing's entry and on
@@ -868,8 +904,8 @@ def embed_work(
                 progress(item, "error")
                 continue
             existed = path.exists()
-            kept = (_matching_spool(path, {**identity, "doc_id": item.doc_id},
-                                    item.payload.get("sha256")) if existed else None)
+            kept = (_matching_spool(path, {**identity, "doc_id": item.doc_id}, item)
+                    if existed else None)
             if kept is not None:
                 stats.measure_bm25(kept, identity["sparse_parameters"])
                 stats.docs_skipped += 1
@@ -880,7 +916,7 @@ def embed_work(
                 markdown_path = join_local_path(corpus_root, item.local_path, corpus)
                 sidecar_path = join_local_path(corpus_root, item.sections_path, corpus,
                                                field="sections_path")
-                sections = read_sections(sidecar_path)
+                sections = read_sections(sidecar_path, item.payload.get("sections_sha256"))
                 markdown = _read_markdown(markdown_path, item.payload.get("sha256"))
                 points = section_points(
                     markdown, sections, item.doc_id, item.payload, title=item.title,
@@ -975,8 +1011,8 @@ def load_work(
 
     Per filing: already in ``ledger`` -> ``docs_skipped`` (its leftover spool removed unless
     ``keep_spool``); no spool -> ``docs_no_spool``; else ``guard()`` (the vault lock), then
-    the points' payload ``sha256`` checked against the item's when it names one (a
-    :class:`SpoolError` ``identity`` otherwise), then
+    the points' payload checked against the item's (:func:`payload_differences`; a
+    :class:`SpoolError` ``identity`` when they differ), then
     ``load_spool(expected={doc_id, model, model_revision, chunking, sparse_parameters})``, then
     ``ledger.mark(doc_id, chunks, payload={"source_code", "coverage", "chunking", "sparse"})``,
     then the spool is deleted unless ``keep_spool``. **Any exception before the mark means not
@@ -1024,10 +1060,10 @@ def load_work(
                     raise SpoolError(path, "identity", "; ".join(
                         f"{key} is {meta.get(key)!r} in the spool, the collection records "
                         f"{expected[key]!r}" for key in wrong))
-                # The points must carry the work item's sha256 (the Markdown planned): a spool
-                # embedded before the filing was converted again would load the old text and
-                # be recorded done. A spool with no point carries no payload: it cannot be
-                # checked (loading it only removes the filing's points).
+                # The points must carry the work item's payload: a spool embedded before the
+                # filing was converted again, or its row corrected, would load the old text or
+                # metadata and be recorded done. A spool with no point carries no payload: it
+                # cannot be checked (loading it only removes the filing's points).
                 sha256 = item.payload.get("sha256")
                 stale = sorted({str(p.get("sha256")) for p in points.payloads
                                 if p.get("sha256") != sha256}) if sha256 is not None else []
@@ -1035,6 +1071,10 @@ def load_work(
                     raise SpoolError(path, "identity", (
                         f"sha256 is {', '.join(stale)} in the spool's points, the work item "
                         f"names {sha256} (converted again since embed? embed again)"))
+                if differ := payload_differences(item, points):
+                    raise SpoolError(path, "identity", (
+                        f"{', '.join(differ)} differ between the spool's points and the work "
+                        "item (corrected in the vault since embed? embed again)"))
                 if recorded is None:
                     record_identity(store, collection, target)
                     recorded = target

@@ -138,7 +138,12 @@ def prepare_collection(store: QdrantStore, collection: str, dim: int, *,
 
     - ``None``: ``store.ensure_collection(collection, dim)``, the call every
       single-vector run has always made (one unnamed cosine vector of ``dim``);
-      no payload index is created. Returns ``[]``.
+      then, while the collection holds no point (just created, or a first run
+      that stopped here), ``store.ensure_payload_indexes(collection)``, the
+      engine's default list: a search in ``auto`` mode uses the date intervals
+      only when ``date_start`` and ``date_end`` are indexed. The indexes of a
+      collection that holds points are never touched (``sync-metadata
+      --create-indexes``). Returns the indexes created now.
     - a ``CollectionLayout``: ``store.ensure_collection(collection, dim,
       layout=layout)`` (the hybrid collection, created or checked: named dense
       and sparse vectors, quantisation, on-disk settings), then
@@ -155,7 +160,7 @@ def prepare_collection(store: QdrantStore, collection: str, dim: int, *,
     try:
         if layout is None:
             store.ensure_collection(collection, dim)
-            return []
+            return [] if store.count(collection) else store.ensure_payload_indexes(collection)
         store.ensure_collection(collection, dim, layout=layout)
         return store.ensure_payload_indexes(collection, payload_indexes(layout), layout=layout)
     except CollectionMismatchError as exc:
@@ -400,6 +405,7 @@ def run_ingest(
     store: QdrantStore | None = None,
     embedder: object | None = None,
     on_target: Optional[Callable[[object, object], None]] = None,
+    check_store: Optional[Callable[[QdrantStore], None]] = None,
     settings: Settings | None = None,
     guard: Optional[Callable[[], None]] = None,
     layout: CollectionLayout | None = None,
@@ -442,7 +448,10 @@ def run_ingest(
     ``on_target(host, port)`` is called once, right after the store is
     constructed and before any collection work, with the store's ``host`` and
     ``port`` attributes (``None`` when it has none): the Qdrant the run really
-    writes to.
+    writes to. ``check_store(store)`` is called right after it, before the
+    embedder is loaded and the collection created: an exception it raises
+    ends the run there (the CLI's vault source checks that this Qdrant is the
+    one the ledger is about, ``vault.require_ledger_points``).
 
     ``layout`` is the collection's (the corpus route's,
     ``routing.CorpusRoute.layout``). This per-document path writes one
@@ -466,6 +475,8 @@ def run_ingest(
         store = build_store(settings)
     if on_target is not None:
         on_target(getattr(store, "host", None), getattr(store, "port", None))
+    if check_store is not None:
+        check_store(store)
     if embedder is None:
         embedder = build_embedder(settings)
     try:

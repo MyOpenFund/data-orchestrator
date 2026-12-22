@@ -1184,6 +1184,7 @@ def _run_vault_source(args, collection: str) -> int:
             items, collection=collection, ledger=ledger, ocr=args.ocr,
             limit=args.limit, on_progress=_make_progress(args.progress_every),
             on_target=_print_qdrant_target, settings=args.engine_settings,
+            check_store=lambda store: vault_mod.require_ledger_points(conn, store, collection),
             guard=_lock_guard(vault_mod, conn, collection, "vault ingestion"),
             layout=_route_layout(args.corpus),
         )
@@ -1471,6 +1472,23 @@ def _read_work_for(args) -> list | int:
               f"not '{args.corpus}' (--corpus)", file=sys.stderr)
         return 2
     return items
+
+
+def _wrong_collection(args, items: list, collection: str) -> str | None:
+    """The usage error of a work list planned for another collection than load's, else
+    ``None``: its filings may already be in this one, and load would then delete their
+    spools unread. A work list written before plan recorded the collection cannot be
+    checked: said on stderr, and loaded."""
+    planned = {item.collection for item in items}
+    others = sorted(planned - {collection, None})
+    if others:
+        return (f"the work list {args.work} was planned for {', '.join(others)}, not for "
+                f"'{collection}': give load the same --collection as plan, or plan again")
+    if None in planned:
+        print(f"warning: the work list {args.work} does not name the collection it was planned "
+              f"for (written by an earlier version): loading into '{collection}' unchecked",
+              file=sys.stderr)
+    return None
 
 
 def _stage_progress(command: str, every: int):
@@ -1763,6 +1781,10 @@ def _run_load(args, route, collection: str) -> int:
     items = _read_work_for(args)
     if isinstance(items, int):
         return items
+    err = _wrong_collection(args, items, collection)
+    if err is not None:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
     if not Path(args.spool).expanduser().is_dir():   # a mistyped --spool would load nothing, ok
         print(f"error: --spool {args.spool} does not exist or is not a directory",
               file=sys.stderr)
@@ -1779,6 +1801,7 @@ def _run_load(args, route, collection: str) -> int:
         vault_mod.require_contract_schema(conn)
         store = _stage_store(settings)
         _print_qdrant_target(getattr(store, "host", None), getattr(store, "port", None))
+        vault_mod.require_ledger_points(conn, store, collection)
         # The ledger records what the vectors are: the collection's identity once it holds
         # points (the spools must match it), not this host's settings.
         ledger = _load_ledger(vault_mod, conn, args, collection,
@@ -1885,6 +1908,7 @@ def _run_pipeline(args, route, collection: str) -> int:
         ledger = _load_ledger(vault_mod, conn, args, collection, identity)
         store = _stage_store(settings)
         _print_qdrant_target(getattr(store, "host", None), getattr(store, "port", None))
+        vault_mod.require_ledger_points(conn, store, collection)
         stages.check_identity(store, collection, identity)  # before the model is loaded
         embedder, sparse, tokenizer = _embed_tools(settings)
         print(f"→ pipeline: corpus '{args.corpus}' into '{collection}' (work {work_path}, "

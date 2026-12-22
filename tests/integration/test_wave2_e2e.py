@@ -4,6 +4,7 @@ import socket
 import psycopg2
 import pytest
 from qdrant_client import QdrantClient
+from rag_engine.schema import PAYLOAD_INDEXES
 
 from data_orchestrator import cli
 from data_orchestrator.routing import collection_name
@@ -82,6 +83,10 @@ def test_cli_vault_ingests_selection_and_records_state(
     assert done == ["doc-md", "doc-text"]
     client = QdrantClient(host=qdrant_addr[0], port=qdrant_addr[1])
     assert client.count(_coll()).count > 0
+    # The run created the collection: it has the engine's payload indexes, the two date
+    # ones included (a search in auto mode reads them to use the date intervals).
+    assert {f: i.data_type.value for f, i in
+            client.get_collection(_coll()).payload_schema.items()} == dict(PAYLOAD_INDEXES)
 
     with psycopg2.connect(clean_state) as conn2, conn2.cursor() as cur:
         cur.execute("SELECT tool, outcome, corpus, totals->>'docs_unsupported' FROM runs")
@@ -174,6 +179,33 @@ def test_cli_vault_second_run_selects_nothing(
     assert rc == 3
     after = QdrantClient(host=qdrant_addr[0], port=qdrant_addr[1]).count(_coll()).count
     assert after == before  # anti-join found nothing new (doc-gone re-errors)
+
+
+def test_a_vault_run_into_a_qdrant_that_lost_the_collection_stops(
+    clean_state, qdrant_addr, corpus_dir, monkeypatch, capsys
+):
+    """The ledger records documents, the collection is gone (another instance, a lost
+    volume): exit 1, nothing created, nothing recorded; the ledger rows deleted, the same
+    command builds it again."""
+    _seed(clean_state, corpus_dir)
+    args = ["--source-codes", "us,ecb"]
+    assert _cli(monkeypatch, clean_state, qdrant_addr, corpus_dir, args) == 0
+    client = QdrantClient(host=qdrant_addr[0], port=qdrant_addr[1])
+    client.delete_collection(_coll())
+    capsys.readouterr()
+    assert _cli(monkeypatch, clean_state, qdrant_addr, corpus_dir, args) == 1
+    err = capsys.readouterr().err
+    assert "MissingPointsError" in err and "2 document(s)" in err
+    assert not client.collection_exists(_coll())
+    conn = psycopg2.connect(clean_state)
+    with conn, conn.cursor() as cur:
+        cur.execute("SELECT outcome, exit_code FROM runs ORDER BY finished_at DESC LIMIT 1")
+        assert cur.fetchall() == [("failed", 1)]
+        cur.execute("DELETE FROM rag_ingestions WHERE collection = %s", (_coll(),))
+        assert cur.rowcount == 2
+    conn.close()
+    assert _cli(monkeypatch, clean_state, qdrant_addr, corpus_dir, args) == 0
+    assert client.count(_coll()).count > 0
 
 
 def test_cli_vault_filters(clean_state, qdrant_addr, corpus_dir, monkeypatch):

@@ -39,6 +39,7 @@ class FakeClient:
         self._log = log
         self.points = []
         self.sizes = {}  # collection -> stored vector size
+        self.indexes = {}  # collection -> {field: kind} of its payload indexes
         self.waits = []
 
     def collection_exists(self, collection_name):
@@ -47,10 +48,18 @@ class FakeClient:
     def get_collection(self, collection_name):
         return SimpleNamespace(config=SimpleNamespace(params=SimpleNamespace(
             vectors=SimpleNamespace(size=self.sizes[collection_name],
-                                    distance=models.Distance.COSINE))))
+                                    distance=models.Distance.COSINE))),
+            payload_schema={field: SimpleNamespace(data_type=kind) for field, kind
+                            in self.indexes.get(collection_name, {}).items()})
 
     def create_collection(self, collection_name, vectors_config):
         self.sizes[collection_name] = vectors_config.size
+
+    def create_payload_index(self, collection_name, field_name, field_schema, wait=True):
+        self.indexes.setdefault(collection_name, {})[field_name] = field_schema
+
+    def count(self, collection_name, exact=True):
+        return SimpleNamespace(count=len(self.points))
 
     def upsert(self, collection_name, points, wait=True):
         self._log.append(("qdrant", collection_name, len(points)))
@@ -1205,14 +1214,37 @@ def test_prepare_collection_refuses_a_hybrid_collection_of_another_dimension(tmp
         prepare_collection(store, "company-e5b-v2", DIM * 2, layout=_company_layout())
 
 
-def test_prepare_collection_without_layout_is_the_single_vector_path(monkeypatch):
+def test_prepare_collection_without_layout_is_the_single_vector_path():
     """layout=None: the call the central-bank run has always made,
-    ``ensure_collection(name, dim)`` (no layout argument), and no index."""
+    ``ensure_collection(name, dim)`` (no layout argument), then the engine's default
+    indexes on the collection just created: without the two date ones, a search in
+    ``auto`` mode filters on ``date`` alone and misses the documents dated to a month."""
+    from rag_engine.schema import PAYLOAD_INDEXES
+
     log = []
     store = FakeStore(log)  # its ensure_collection takes no layout argument
-    spy = _IndexSpy(store, monkeypatch)
+    assert prepare_collection(store, "c", DIM) == [field for field, _ in PAYLOAD_INDEXES]
+    assert store.ensured == [("c", DIM)] and log == []
+    assert store.client.indexes == {
+        "c": {field: models.PayloadSchemaType(kind) for field, kind in PAYLOAD_INDEXES}}
+
+
+def test_prepare_collection_leaves_the_indexes_of_a_collection_with_points_alone():
+    """Production: indexes on existing points are the operator's step (``sync-metadata
+    --create-indexes``), never a side effect of an ingestion."""
+    store = FakeStore([])
     prepare_collection(store, "c", DIM)
-    assert store.ensured == [("c", DIM)] and spy.calls == [] and log == []
+    store.client.indexes.clear()
+    store.upsert("c", [models.PointStruct(id=1, vector=[0.1] * DIM, payload={"doc_id": "x"})])
+    assert prepare_collection(store, "c", DIM) == []
+    assert store.client.indexes == {}
+
+
+def test_a_collection_left_empty_and_without_its_indexes_gets_them_on_the_next_run():
+    """A first run stopped between the creation and the indexes."""
+    store = FakeStore([])
+    store.ensure_collection("c", DIM)
+    assert "date_start" in prepare_collection(store, "c", DIM)
 
 
 def test_the_single_vector_path_refuses_a_hybrid_collection(tmp_path):

@@ -385,9 +385,9 @@ the stages.
   restricted to the Markdown rows (`text/markdown`), the doc types and the year
   window (`--years YYYY-YYYY` or `YYYY`, or `--year-min` / `--year-max`), at
   most `--limit` filings, in `doc_id` order. It writes the **work list**
-  (JSON Lines: `doc_id`, `local_path`, `sections_path`, `payload`, `title`),
-  with paths relative to the corpus data root so the list travels with the
-  files. The payload is the vault row's ([Qdrant payload](#qdrant-payload));
+  (JSON Lines: `doc_id`, `local_path`, `sections_path`, `payload`, `title`,
+  `collection`), with paths relative to the corpus data root so the list travels
+  with the files. The payload is the vault row's ([Qdrant payload](#qdrant-payload));
   the title is the MCP's `filing_title` format, from the payload's `company`,
   `sec_form`, `period_of_report` and `date` (the filing date): `MICROSOFT CORP
   10-K for the period ended 2022-06-30, filed 2022-07-28` (`<company> <form>,
@@ -410,11 +410,16 @@ the stages.
   that document, an Item the primary document; spec 5.9), and `document_url`
   stays the row's (the primary document); a part of a split complete
   submission (before ~2001, empty url) keeps the row's `source_url`. A
-  filing whose spool reads cleanly, for the same Markdown (the work item's
-  `sha256`: a filing converted again is embedded again), with
-  the same model, chunking and BM25 parameters is skipped; a spool that fails
-  to read (a killed process) or was made with other parameters is written
-  again (`spools_rewritten`). A filing the gate refuses gets no spool and is
+  filing whose spool reads cleanly, with the same model, chunking and BM25
+  parameters and the work item's payload on its points is skipped; a spool that
+  fails to read (a killed process), was made with other parameters or carries
+  another payload is written again (`spools_rewritten`). The payload covers the
+  Markdown (`sha256`), the sidecar (`sections_sha256`) and every corrected field
+  (a date, a name, `accepted_at`): a filing converted again, or whose vault row
+  was corrected before a new `plan`, is embedded again. Not compared: the keys
+  the engine writes itself and `source_url` (a section's points carry their own
+  document's); the order of the keys and a null in place of an absent key are no
+  difference. A filing the gate refuses gets no spool and is
   counted apart (`docs_refused_coverage`, named in
   `refused_coverage_doc_ids` and on stderr with the section and the lines
   lost). Every refusal is also written whole, one JSON line each (`doc_id`,
@@ -422,9 +427,10 @@ the stages.
   `run_started_at`), to `coverage-refusals.jsonl` in the spool directory,
   appended run after run: the report names only the first
   `DATA_ORCHESTRATOR_REPORT_DOC_IDS`. A missing file, a sidecar that does not
-  tile the Markdown or of another schema, or a Markdown whose bytes do not
-  hash to the work item's `sha256` (converted again since plan: plan again)
-  fails that filing, named; the run goes on. A filing that fails or is
+  tile the Markdown or of another schema, or a Markdown or a sidecar whose
+  bytes do not hash to the work item's `sha256` or `sections_sha256` (converted
+  again since plan: plan again) fails that filing, named; the run goes on. A
+  row without `sections_sha256` has no sidecar check. A filing that fails or is
   refused by the gate has its earlier spool, which did not match, removed
   (`spools_removed`, on stderr when not 0): `load` never picks up the spool
   of an earlier Markdown for it. A spool that matched is never touched. Its report is
@@ -438,17 +444,22 @@ the stages.
   (`core.prepare_collection`: the hybrid layout and the company payload
   indexes), then per filing: already in `rag_ingestions` for the collection:
   skipped (its leftover spool removed); no spool: counted (`docs_no_spool`);
-  a spool whose points carry another `sha256` than the work item's (embedded
-  before the filing was converted again and planned again) is refused by name
-  (`SpoolError ... (identity): sha256 ...`), a failed filing (a spool with no
-  point carries no `sha256` and cannot be checked);
+  a spool whose points carry another payload than the work item's (embedded
+  before the filing was converted again, or its row corrected, and planned
+  again; same comparison as `embed`) is refused by name, with the keys that
+  differ (`SpoolError ... (identity): ...`), a failed filing: run `embed` again
+  (a spool with no point carries no payload and cannot be checked);
   else the spool is upserted (`rag_engine.spool.load_spool`), then the filing
   is recorded in `rag_ingestions` (chunk count; `embedding_version`
   `e5-prefixes-v1+chunking-v2+min_words=0+year_row_alone+Qdrant/bm25@<revision, 7 digits>`), then the
   spool is deleted unless `--keep-spool` / `DATA_ORCHESTRATOR_KEEP_SPOOL`
   (a spool that cannot be deleted is named and counted,
   `spools_not_removed`, never a failure: the filing is in). A `--spool`
-  directory that does not exist is a usage error (exit 2).
+  directory that does not exist is a usage error (exit 2), as is a work list
+  planned for another collection (`--collection` forgotten on `load`, say: the
+  filings already in the default collection would be skipped and their spools
+  deleted). A work list written before `plan` recorded the collection is loaded
+  as before, with a warning that it was not checked.
   **Any error before the record means not loaded**: no record, the spool is
   kept, the filing is named, and the next run loads it again (point ids are
   deterministic: loading twice changes nothing). A spool replaces every
@@ -701,6 +712,25 @@ either: the document is not recorded, and the next run writes it again. A `recon
 (drift audit + soft-deleted cleanup) is a specified future addition, not
 built here.
 
+`rag_ingestions` names a collection, not the Qdrant that holds it. So before
+their first write the `vault` source, `load` and `--pipeline` compare the two:
+when the ledger records documents with points in the collection and this Qdrant
+holds no point of it (`QDRANT_HOST` names another instance, a volume was lost),
+the run stops with exit 1 (`MissingPointsError`) and writes nothing. Going on
+would write the new documents there and record them as done, and the right
+Qdrant would never be offered them. A collection the ledger does not know (a
+first run) or knows only by empty documents (`chunk_count` 0) passes;
+`--count-only` and `plan` never ask Qdrant. **To build a lost or dropped
+collection again**, delete its ledger rows first, then run the ingestion:
+
+```sql
+DELETE FROM rag_ingestions WHERE collection = '<collection>';
+```
+
+The check sees an absent or empty collection only: an older copy that holds some
+points passes, and `sync-metadata` lists what it lacks (`missing-in-qdrant`).
+The `cb_corpus` disk source is not checked.
+
 ## Run reports and exit codes
 
 Every ingest run (`vault`, `cb_corpus`) and every company stage (`plan`,
@@ -738,7 +768,9 @@ error (exit 1 or 2, before any work). Exit codes are honest:
   below) count as failed in (a) and (b), so a run where they pass the ratio is
   at least `degraded`;
 - `1` **failed**: a fatal error (e.g. Qdrant unreachable; a refused API key,
-  at setup or in the middle of a run; an embedding model whose dimension is
+  at setup or in the middle of a run; a Qdrant that holds no point of a
+  collection the ledger records documents in, [above](#the-write-protocol); an
+  embedding model whose dimension is
   not the declared one; a collection that is not a single unnamed vector of
   the model's dimension with cosine distance — another dimension, another
   distance, named vectors: refused before any document, whether it
@@ -857,7 +889,12 @@ payload indexes (`rag_engine.store.COMPANY_INDEXES`: `doc_id`,
 `entity_value`, `doc_type`, `sec_form`, `section`, `section_kind`,
 `language`, `date`, `date_start`, `date_end`, `accepted_at`, `year`), and
 `sync-metadata` reads and creates that list on any collection of named
-vectors (the list follows the collection, not `--corpus`). A `company-e5b-v2` that
+vectors (the list follows the collection, not `--corpus`). A new single-vector
+collection (one that holds no point yet) gets the engine's default list
+(`PAYLOAD_INDEXES`, `date_start` and `date_end` included: without them a
+search in `auto` mode filters on `date` alone and misses a document dated to
+a month or a year); one that holds points is left as it is, its missing
+indexes are created by `sync-metadata --create-indexes`. A `company-e5b-v2` that
 exists as one unnamed vector is refused (`CollectionMismatchError ...: use
 another --collection`), as is the single-vector path into a hybrid
 collection. The exhibit sections of a filing named by
