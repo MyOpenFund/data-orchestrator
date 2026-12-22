@@ -180,7 +180,7 @@ def test_sync_metadata_changes_the_owned_keys_only(
     # 1. Dry run with the read-only key: counts, CSV, nothing written.
     dry_csv = tmp_path / "dry.csv"
     assert _sync(monkeypatch, pg, addr, corpus_dir, tmp_path, IT_QDRANT_READ_ONLY_KEY,
-                 "--csv", str(dry_csv), "--page-size", "3", "--doc-batch", "2") == 0
+                 "--csv", str(dry_csv), "--page-size", "3", "--doc-batch", "2") == 3  # e-deleted: drift it does not correct
     out = capsys.readouterr().out
     assert _snapshot(client, coll) == before
     assert "  documents          : 7" in out
@@ -210,7 +210,7 @@ def test_sync_metadata_changes_the_owned_keys_only(
     # 3. --write with the write key.
     write_csv = tmp_path / "write.csv"
     assert _sync(monkeypatch, pg, addr, corpus_dir, tmp_path, IT_QDRANT_KEY,
-                 "--write", "--csv", str(write_csv)) == 0
+                 "--write", "--csv", str(write_csv)) == 3  # e-deleted: drift it does not correct
     out = capsys.readouterr().out
     assert "payload indexes created: date_start, date_end" in out
     assert "  documents written  : 6" in out
@@ -250,7 +250,7 @@ def test_sync_metadata_changes_the_owned_keys_only(
 
     # 4. Second run: nothing to write, nothing moves.
     assert _sync(monkeypatch, pg, addr, corpus_dir, tmp_path, IT_QDRANT_KEY, "--write",
-                 "--csv", str(tmp_path / "again.csv")) == 0
+                 "--csv", str(tmp_path / "again.csv")) == 3  # e-deleted: drift it does not correct
     out = capsys.readouterr().out
     assert "  documents written  : 0" in out and "  points disagreeing : 0 document(s)" in out
     assert _snapshot(client, coll) == after

@@ -7,7 +7,7 @@ layer** that sits between three systems, each owning one thing:
 |---|---|---|
 | **vault** (Postgres) | facts, document selection, ingestion state (`documents`, `rag_ingestions`) | reads the selection, writes the ingestion record |
 | **rag-engine** (library) | the RAG engine — chunking, embedding, point ids and payloads, Qdrant store | calls it once per document, never reimplements it |
-| **Qdrant** | the derived vector projection | writes to it, treats it as rebuildable from vault + corpus |
+| **Qdrant** | the derived vector projection | writes to it; rebuildable from vault + corpus by a full re-ingestion only, it does not follow later corrections ([caveats](#what-qdrant-does-not-follow-yet)) |
 
 > read whatever the vault says is new → hand it to rag-engine → land it in Qdrant
 
@@ -712,6 +712,36 @@ either: the document is not recorded, and the next run writes it again. A `recon
 (drift audit + soft-deleted cleanup) is a specified future addition, not
 built here.
 
+### What Qdrant does not follow yet
+
+The ledger and the collection agree on *which* documents were ingested; they
+do not keep Qdrant in step with what changes in the vault afterwards. Until
+the fix of RAG chantier 2 (sha256 in `rag_ingestions`, re-selection on a
+changed sha256, delete before re-upsert):
+
+- **A recorded document is not offered again.** The `vault` source, and
+  `cb_corpus` when it resumes, select by an anti-join on `rag_ingestions
+  (corpus, doc_id, collection)` (or the local ledger with `--no-vault`), which
+  stores no sha256: a corrected or reconverted file keeps its old points.
+  Only the date metadata can be aligned afterwards (`sync-metadata`).
+  `cb_corpus --no-resume` ingests everything again, which is where the next
+  point applies.
+- **`ingest_document` is append-only.** The `vault` and `cb_corpus` sources
+  write through `rag_engine.ingest.ingest_document`, which only upserts: when
+  a document is ingested again and now cuts into fewer chunks, the points of
+  the old chunks beyond the new ones stay in the collection. The company
+  `load` stage is different: `rag_engine.spool.load_spool` deletes the
+  document's other points after the upsert.
+- **A deleted document stays searchable.** Nothing deletes points when the
+  vault sets `deleted_at` or a `documents` row goes. `sync-metadata` reports
+  such a document as `missing-in-vault`, and a document recorded with points
+  of which the collection holds none as `missing-in-qdrant`; either makes it
+  exit 3
+  ([its exit codes](#correcting-dates-in-qdrant-sync-metadata)).
+
+To rebuild a collection that has drifted, drop it, delete its ledger rows
+(the SQL below) and ingest again.
+
 `rag_ingestions` names a collection, not the Qdrant that holds it. So before
 their first write the `vault` source, `load` and `--pipeline` compare the two:
 when the ledger records documents with points in the collection and this Qdrant
@@ -757,7 +787,8 @@ is written by `--count-only`, by `probe`, by `sync-metadata`, or by a run stoppe
 error (exit 1 or 2, before any work). Exit codes are honest:
 
 - `0` **ok**;
-- `3` **degraded** when (a) nothing was ingested while attempts failed, or
+- `3` **degraded** (for `sync-metadata`, drift it does not correct: see
+  [its exit codes](#correcting-dates-in-qdrant-sync-metadata)) when (a) nothing was ingested while attempts failed, or
   (b) `docs_failed / docs_attempted` exceeds the ratio, where
   `docs_attempted = ingested + empty + failed` (resume skips excluded). The
   ratio is `DATA_ORCHESTRATOR_DEGRADED_FAILURE_RATIO`, default `0.10`; `0` =
@@ -1233,8 +1264,14 @@ Each ledger document gets one action:
 | `unchanged` | dated in the vault, every point already carries the expected owned keys | nothing |
 | `updated` | dated in the vault, at least one point differs | its points |
 | `undated` | no `date` in the vault (`date`, `date_start`, `date_end` must then be absent; a search finds the document only with `include_undated`) | its points, when they differ |
-| `missing-in-qdrant` | recorded in `rag_ingestions`, no point in the collection | nothing |
+| `missing-in-qdrant` | recorded in `rag_ingestions` with points (`chunk_count` > 0), no point in the collection | nothing |
 | `missing-in-vault` | no `documents` row, or the row has `deleted_at` set | nothing (its points are left as they are) |
+| `empty` | recorded with `chunk_count` 0 (no extractable text) and no point in the collection, as expected | nothing |
+
+`missing-in-qdrant` and `missing-in-vault` are drift that `sync-metadata`
+does not correct: a run that finds any exits 3, dry run or `--write`, with a
+`warning: drift between rag_ingestions and Qdrant …` line on stderr that
+gives both counts ([what Qdrant does not follow yet](#what-qdrant-does-not-follow-yet)).
 
 The CSV has one row per document and differing key: `doc_id`, `action`,
 `field`, `qdrant_value`, `vault_value`, `note` (a value is empty when the key
@@ -1259,6 +1296,7 @@ Done (dry run: nothing was written to Qdrant).
   undated            : 1
   missing-in-qdrant  : 0
   missing-in-vault   : 0
+  empty              : 0
   documents to write : 5
   points read        : 22
   points disagreeing : 0 document(s)
@@ -1285,7 +1323,10 @@ written` instead of `documents to write`, and lists the indexes it created.
 document whose points disagree, and for one whose point count changed between
 the read and the write (an ingestion that did not take the lock).
 
-**Exit codes**: `0` the run reached its end (dry run or write); `1` a fatal
+**Exit codes**: `0` the run reached its end (dry run or write) and found no
+drift; `3` it reached its end and found `missing-in-qdrant` or
+`missing-in-vault` documents (the corrections of the others are written all
+the same with `--write`); `1` a fatal
 error, said as `error: fatal: <Type>: <message>` with what to do: the vault
 or Qdrant unreachable, a refused key (`QdrantAuthError`, with which key the
 step needs), the collection lock held (`CollectionBusyError`), a collection

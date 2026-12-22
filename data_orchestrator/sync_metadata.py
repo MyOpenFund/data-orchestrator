@@ -89,7 +89,10 @@ UPDATED = "updated"
 UNDATED = "undated"
 MISSING_IN_QDRANT = "missing-in-qdrant"
 MISSING_IN_VAULT = "missing-in-vault"
-ACTIONS = (UNCHANGED, UPDATED, UNDATED, MISSING_IN_QDRANT, MISSING_IN_VAULT)
+#: Recorded with ``chunk_count`` 0 (no extractable text) and without points: no
+#: point by design, so neither a difference nor drift.
+EMPTY = "empty"
+ACTIONS = (UNCHANGED, UPDATED, UNDATED, MISSING_IN_QDRANT, MISSING_IN_VAULT, EMPTY)
 
 #: One row per document and owned key that differs (one row, ``field`` empty,
 #: for a document missing in Qdrant or in the vault). Values: empty when the key
@@ -99,7 +102,8 @@ CSV_COLUMNS = ("doc_id", "action", "field", "qdrant_value", "vault_value", "note
 
 #: ``{doc_ids}`` / ``{limit}``: the filters.
 LEDGER_SQL = (
-    "SELECT r.doc_id AS ledger_doc_id, d.doc_id AS vault_doc_id, d.deleted_at, "
+    "SELECT r.doc_id AS ledger_doc_id, r.chunk_count AS ledger_chunk_count, "
+    "d.doc_id AS vault_doc_id, d.deleted_at, "
     + ", ".join(f"d.{c}" for c in _PAYLOAD_COLUMNS if c != "doc_id")
     + ", d.extra\n"
     "FROM rag_ingestions r\n"
@@ -470,12 +474,15 @@ def _one(row, points, keys, stats: SyncStats, store, collection, *, write, inclu
             "no documents row"
         return [{"doc_id": doc_id, "action": MISSING_IN_VAULT, "field": "", "qdrant_value": "",
                  "vault_value": "", "note": f"{note}; {len(points)} point(s) left as they are"}]
+    if not points and row.get("ledger_chunk_count") == 0:
+        stats.actions[EMPTY] += 1
+        return []
     if not points:
         stats.actions[MISSING_IN_QDRANT] += 1
         return [{"doc_id": doc_id, "action": MISSING_IN_QDRANT, "field": "", "qdrant_value": "",
                  "vault_value": "", "note": "recorded in rag_ingestions, no point in the collection"}]
     vault_row = {k: v for k, v in row.items()
-                 if k not in ("ledger_doc_id", "vault_doc_id", "deleted_at")}
+                 if k not in ("ledger_doc_id", "ledger_chunk_count", "vault_doc_id", "deleted_at")}
     expected = expected_values(doc_id, vault_row, keys)
     diffs, disagree = compare(doc_id, expected, points, keys)
     undated = "date" not in expected

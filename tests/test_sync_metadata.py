@@ -450,6 +450,51 @@ def test_cli_dry_run_prints_counts_and_the_csv(cli_env, tmp_path, capsys):
     assert conn.closed
 
 
+@pytest.mark.parametrize("write", [False, True])
+@pytest.mark.parametrize("ledger,seeded,kind", [
+    ([lambda: vault_row("deleted", deleted=True)], ["deleted"], "missing-in-vault"),
+    ([lambda: vault_row("gone", gone=True)], ["gone"], "missing-in-vault"),
+    ([lambda: vault_row("nowhere")], [], "missing-in-qdrant"),
+])
+def test_cli_drift_it_cannot_correct_exits_3(cli_env, capsys, ledger, seeded, kind, write):
+    store, conn = cli_env
+    seed(store, "fine")
+    for doc_id in seeded:
+        seed(store, doc_id)
+    conn.ledger = [vault_row("fine"), *(make() for make in ledger)]
+    argv = ["sync-metadata", "--collection", COLLECTION] + (["--write"] if write else [])
+    rc = cli.main(argv)
+    captured = capsys.readouterr()
+    assert rc == 3
+    assert f"  {kind:<19}: 1" in captured.out
+    assert "drift" in captured.err and kind in captured.err
+
+
+def test_a_document_recorded_empty_is_not_missing_in_qdrant(tmp_path):
+    # core records a document with no extractable text with chunk_count 0: no
+    # point by design, so no drift.
+    store = make_store()
+    conn = LedgerConn([vault_row("blank", ledger_chunk_count=0), vault_row("lost", ledger_chunk_count=3)])
+    stats, rows = run(conn, store, tmp_path)
+    assert stats.actions[sm.EMPTY] == 1 and stats.actions[sm.MISSING_IN_QDRANT] == 1
+    assert [r["doc_id"] for r in rows] == ["lost"]
+
+
+def test_cli_a_document_recorded_empty_exits_0(cli_env, capsys):
+    _store, conn = cli_env
+    conn.ledger = [vault_row("blank", ledger_chunk_count=0)]
+    assert cli.main(["sync-metadata", "--collection", COLLECTION]) == 0
+    assert "  empty              : 1" in capsys.readouterr().out
+
+
+def test_cli_no_drift_exits_0_even_with_corrections_to_make(cli_env, capsys):
+    store, conn = cli_env
+    seed(store, "gb-1")
+    conn.ledger = [vault_row("gb-1", date=datetime.date(2015, 12, 17), year=2015)]
+    assert cli.main(["sync-metadata", "--collection", COLLECTION]) == 0
+    assert "drift" not in capsys.readouterr().err
+
+
 def test_cli_default_csv_goes_to_the_state_dir(cli_env, tmp_path, capsys):
     rc = cli.main(["sync-metadata", "--collection", COLLECTION])
     assert rc == 0

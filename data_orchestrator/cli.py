@@ -978,7 +978,8 @@ def _sync_metadata(args) -> int:
     in Qdrant with the vault and, with ``--write``, correct it
     (``data_orchestrator.sync_metadata``). No run report is written (like
     ``probe``): the CSV is the record of a run. Exit 0 when the run reached
-    its end, 1 on a fatal error (the vault, Qdrant, a refused key, the
+    its end, 3 when it reached its end and found drift it does not correct
+    (``missing-in-qdrant``, ``missing-in-vault``), 1 on a fatal error (the vault, Qdrant, a refused key, the
     collection lock held by an ingestion), 2 on a usage or configuration error.
     """
     from . import sync_metadata as sm
@@ -1116,6 +1117,16 @@ def _sync_metadata(args) -> int:
                   f"'{collection}' and corpus '{args.corpus}': {', '.join(missing_ids[:10])}",
                   file=sys.stderr)
     sm.print_summary(stats, write=args.write, elapsed=time.time() - t0, csv_path=csv_path)
+    # Drift sync-metadata cannot correct: the ledger and Qdrant disagree on
+    # which documents exist. Exit 3 (degraded), like an ingestion that did
+    # not reach what it claims, so a scheduler sees it.
+    drift = {a: stats.actions[a] for a in (sm.MISSING_IN_VAULT, sm.MISSING_IN_QDRANT)
+             if stats.actions[a]}
+    if drift:
+        print("warning: drift between rag_ingestions and Qdrant that sync-metadata does not "
+              "correct: " + ", ".join(f"{n} {a}" for a, n in drift.items())
+              + " (rows of the CSV); exit 3", file=sys.stderr)
+        return 3
     return 0
 
 
