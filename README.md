@@ -70,6 +70,7 @@ data-orchestrator/
     vault.py                 # Postgres connection + the rag_ingestions-backed ledger
     probe.py                 # facts probe (has_text_layer / page_count) for OCR policy
     sync_metadata.py         # sync-metadata: vault date metadata -> Qdrant payloads, no re-embedding
+    reconcile.py             # reconcile: read-only audit of a collection against rag_ingestions and the vault
     stages.py                 # company filings: plan / embed / load (work list, spool, hybrid collection)
     cli.py                    # console entrypoint (`data-orchestrator`)
     sources/
@@ -708,9 +709,9 @@ ids are deterministic (derived from `doc_id`, `page`, `chunk_number` by
 `rag_engine.schema.point_id`), so a
 re-ingested document's points overwrite in place instead of duplicating —
 resume is a pure retry, not a special code path. A failed write is not undone
-either: the document is not recorded, and the next run writes it again. A `reconcile` command
-(drift audit + soft-deleted cleanup) is a specified future addition, not
-built here.
+either: the document is not recorded, and the next run writes it again. The drift audit
+is `reconcile` ([below](#auditing-qdrant-against-the-ledger-reconcile)); the cleanup
+of soft-deleted documents is not built.
 
 ### What Qdrant does not follow yet
 
@@ -1337,6 +1338,59 @@ documents done before the error is kept. `2` a usage or configuration error.
 The validation procedure for the production collection (a scratch copy
 first, vectors byte-identical before and after, then production) is in
 [SYNC-METADATA.md](SYNC-METADATA.md).
+
+## Auditing Qdrant against the ledger (reconcile)
+
+```bash
+data-orchestrator reconcile --collection central-bank-e5b-v1            # corpus central-bank
+data-orchestrator reconcile --corpus company --collection company-e5b-v2
+```
+
+A **read-only** audit of one collection for one corpus: it reads the
+`rag_ingestions` rows of `(collection, corpus)` with their `documents` row,
+then scrolls **every point** of the collection (payload `doc_id`, `corpus`,
+`sha256` only, never a vector; `--page-size`, default 1024; a progress line
+every 100,000 points), and classes each document. It writes nothing to Qdrant
+or to the vault, takes no collection lock and writes no run report: the CSV
+(`--csv`, default `<state dir>/reconcile-<collection>-<UTC time>.csv`) and
+the summary are its output. Deleting ledger rows or points (`--write`) is not
+built: it is refused (exit 2) until that cleanup is decided.
+
+| class | meaning | drift |
+|---|---|---|
+| `ok` | live in the vault, as many points as `chunk_count`, one sha256 equal to the vault's | no |
+| `empty` | recorded with `chunk_count` 0, no point | no |
+| `missing-in-vault` | recorded, the `documents` row is gone or has `deleted_at` set (its points, if any, are still searchable) | yes |
+| `missing-in-qdrant` | recorded with points (`chunk_count` > 0 or NULL), live, no point with its `doc_id` | yes |
+| `corpus-mismatch` | the points of its `doc_id` carry another corpus, or none | yes |
+| `sha-disagree` | its points carry several sha256 | yes |
+| `changed-in-vault` | the vault's sha256 is not the one its points carry: the file changed after ingestion ([not followed](#what-qdrant-does-not-follow-yet)) | yes |
+| `count-mismatch` | the point count is not `chunk_count` (an old tail of chunks, a `chunk_count` 0 or NULL with points) | yes |
+| `no-sha` | the counts agree, but the points or the vault row have no sha256 to compare (`cb_corpus` path payloads, a NULL column): said, not compared | no |
+| `orphan-deleted` | points no ledger row of the collection records; its `documents` row has `deleted_at` | yes |
+| `orphan-unknown` | points no ledger row records, and no `documents` row (another vault, a `--no-vault` run, a test Qdrant) | yes |
+| `orphan-live` | points no ledger row records, live in the vault (a crash between the upsert and the record, or an ingestion running now) | yes |
+
+A ledger row takes the first class that fits, in this order:
+`missing-in-vault`, `missing-in-qdrant` (or `empty`), `corpus-mismatch`,
+`sha-disagree`, `changed-in-vault`, `count-mismatch`, `no-sha`, `ok`. Points of
+a `doc_id` recorded under another corpus of the collection, or whose `corpus`
+is another corpus, are left out (`points elsewhere` in the summary). The CSV
+has one row per document of a class other than `ok` and `empty`: `doc_id`,
+`class`, `ledger_chunk_count`, `points`, `points_sha256`, `vault_sha256`,
+`points_corpus` (sets joined by `;`), `note`.
+
+Run beside an ingestion, the audit can see points written and not recorded
+yet (`orphan-live`, `count-mismatch`): run it again once the ingestion ended.
+
+**Exit codes**: `0` nothing drifted; `3` at least one drift class, with a
+`warning: drift between rag_ingestions, the vault and Qdrant: …` line on
+stderr; `1` a fatal error (the vault or Qdrant unreachable, a refused key, a
+collection that does not exist, or a Qdrant that holds no point of a
+collection the ledger records points in, `MissingPointsError`, [as for an
+ingestion](#the-write-protocol): an audit there would class every document
+`missing-in-qdrant`); `2` a usage or configuration error (`--write`, a flag of
+the ingestion sources, `--page-size` below 1).
 
 ## Deploying with the documents contract
 

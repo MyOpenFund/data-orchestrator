@@ -11,6 +11,8 @@ drives the rag-engine library (a dependency, see ``README.md``)::
     data-orchestrator sync-metadata --collection central-bank-e5b-v1           # dry run
     data-orchestrator sync-metadata --collection central-bank-e5b-v1 --write
 
+    data-orchestrator reconcile --collection central-bank-e5b-v1               # read-only audit
+
     data-orchestrator plan --corpus company --doctypes A1 --years 2016-2025 --out work.jsonl
     data-orchestrator embed --work work.jsonl --spool spool/
     data-orchestrator load --work work.jsonl --spool spool/ [--keep-spool]
@@ -90,8 +92,9 @@ def state_dir() -> Path:
 
 # Selectable sources (and the two vault maintenance commands, probe and
 # sync-metadata, which take the same first positional argument).
-SOURCES = ("cb_corpus", "vault", "probe", "sync-metadata", "plan", "embed", "load")
+SOURCES = ("cb_corpus", "vault", "probe", "sync-metadata", "reconcile", "plan", "embed", "load")
 SYNC_METADATA = "sync-metadata"
+RECONCILE = "reconcile"
 # The stages of a corpus with a hybrid collection (data_orchestrator.stages).
 STAGES = ("plan", "embed", "load")
 # The disk source of the company corpus, removed with the documents contract:
@@ -673,6 +676,9 @@ def main(argv: list[str] | None = None) -> int:
         ("--doc-batch", args.doc_batch is not None), ("--include-title", args.include_title),
         ("--include-links", args.include_links), ("--create-indexes", args.create_indexes),
     ) if given]
+    # reconcile takes --csv and --page-size (and refuses the others itself).
+    if args.source == RECONCILE:
+        return _reconcile(args, sync_flags)
     if args.source != SYNC_METADATA and sync_flags:
         print(f"error: {', '.join(sync_flags)} only apply to sync-metadata", file=sys.stderr)
         return 2
@@ -1126,6 +1132,91 @@ def _sync_metadata(args) -> int:
         print("warning: drift between rag_ingestions and Qdrant that sync-metadata does not "
               "correct: " + ", ".join(f"{n} {a}" for a, n in drift.items())
               + " (rows of the CSV); exit 3", file=sys.stderr)
+        return 3
+    return 0
+
+
+def _reconcile(args, sync_flags: list[str]) -> int:
+    """``reconcile``: a read-only audit of a collection against ``rag_ingestions``
+    and the vault's ``documents`` (``data_orchestrator.reconcile``). Nothing is
+    written but the CSV; no run report. Exit 0 when nothing drifted, 3 when any
+    drift class was found, 1 on a fatal error (the vault, Qdrant, a refused key,
+    a missing collection, a Qdrant holding none of a recorded collection), 2 on
+    a usage or configuration error."""
+    from . import reconcile as rc
+    from . import vault as vault_mod
+    from .routing import ROUTING
+
+    if args.write:
+        print("error: reconcile is a read-only audit: --write (deleting ledger rows and "
+              "points) is not built; it waits for a decision (README, 'Auditing Qdrant "
+              "against the ledger')", file=sys.stderr)
+        return 2
+    unsupported = [f for f in sync_flags if f not in ("--csv", "--page-size")] + [
+        flag for flag, given in (
+            ("--count-only", args.count_only), ("--no-vault", args.no_vault),
+            ("--no-resume", args.no_resume), ("--ledger", args.ledger is not None),
+            ("--limit", args.limit is not None),
+            ("--source-codes", args.source_codes is not None),
+            ("--doctypes", args.doctypes is not None),
+            ("--languages", args.languages is not None),
+            ("--year-min", args.year_min is not None), ("--year-max", args.year_max is not None),
+            ("--banks", args.banks is not None), ("--groups", args.groups is not None),
+            ("--root", args.root is not None),
+        ) if given]
+    if unsupported:
+        print(f"error: {', '.join(unsupported)} not supported by reconcile (it audits the "
+              "whole collection for --corpus)", file=sys.stderr)
+        return 2
+    if args.page_size is not None and args.page_size < 1:
+        print("error: --page-size must be >= 1", file=sys.stderr)
+        return 2
+    port_error = _qdrant_port_error()
+    if port_error is not None:
+        print(f"error: {port_error}", file=sys.stderr)
+        return 2
+    try:
+        settings = engine_settings()
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.corpus is None:
+        args.corpus = "central-bank"
+    if args.corpus not in ROUTING:
+        print(f"error: unknown corpus '{args.corpus}' (known: {', '.join(sorted(ROUTING))})",
+              file=sys.stderr)
+        return 1
+    collection = args.collection or collection_name(args.corpus)
+    from .core import build_store
+
+    store = build_store(settings)
+    _print_qdrant_target(getattr(store, "host", None), getattr(store, "port", None))
+    csv_path = (Path(args.csv).expanduser() if args.csv
+                else rc.default_csv_path(state_dir(), collection))
+    print(f"→ reconcile: collection '{collection}', corpus '{args.corpus}' "
+          "(read-only audit: nothing is written)")
+    t0 = time.time()
+    conn = None
+    try:
+        conn = vault_mod.connect()
+        vault_mod.require_contract_schema(conn)
+        stats = rc.run_reconcile(
+            conn, store, corpus=args.corpus, collection=collection, csv_path=csv_path,
+            page_size=args.page_size or rc.DEFAULT_PAGE_SIZE,
+            on_progress=lambda n: print(f"  points scanned={n}", flush=True))
+    except Exception as exc:  # noqa: BLE001 — a clean fatal line, never a traceback
+        print(f"error: fatal: {type(exc).__name__}: {exc}{_sync_advice(exc, collection)}",
+              file=sys.stderr)
+        return 1
+    finally:
+        if conn is not None:
+            conn.close()
+    rc.print_summary(stats, elapsed=time.time() - t0, csv_path=csv_path)
+    if stats.drift:
+        drifted = ", ".join(f"{n} {c}" for c, n in stats.classes.items()
+                            if n and c in rc.DRIFT_CLASSES)
+        print(f"warning: drift between rag_ingestions, the vault and Qdrant: {drifted} "
+              "(rows of the CSV); exit 3", file=sys.stderr)
         return 3
     return 0
 
