@@ -1143,8 +1143,8 @@ def _reconcile(args, sync_flags: list[str]) -> int:
     written but the CSV; no run report. Exit 0 when nothing drifted, 3 when any
     drift class was found, 1 on a fatal error (the vault, Qdrant, a refused key,
     a missing collection, a Qdrant holding none of a recorded collection, a
-    collection the ledger does not record under ``--corpus``), 2 on a usage or
-    configuration error."""
+    collection with neither a ledger row nor an orphan of ``--corpus``), 2 on a
+    usage or configuration error."""
     from . import reconcile as rc
     from . import vault as vault_mod
     from .routing import ROUTING
