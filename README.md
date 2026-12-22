@@ -1212,6 +1212,8 @@ during embed, ends that previous session on the server
 (`pg_terminate_backend` on its recorded pid and session start, so never a
 later session given the same pid; allowed for the same role, then waits at most `DATA_ORCHESTRATOR_PG_TAKEOVER_WAIT_S` seconds, default 10, for
 it to go) if it still holds the ingestion lock, and never ends another run's.
+When another run holds one of the locks by then, the refusal says that the
+spools are kept and gives the `load` command that is enough once it ended.
 
 **A stale lock.** A run whose machine went to sleep or lost its network
 stops (see below), but the server does not know: it keeps that session, and
