@@ -279,7 +279,15 @@ def test_production_chunking_is_v2_keeping_short_chunks():
 #: (rag-engine 0.3.1). A rag-engine release that changes a default of ``ChunkingOptions.v2()``
 #: changes the cut under the same label, and spools or collections of the two cuts would mix
 #: unnoticed: this test fails first, so the label is renamed with the new cut.
+#:
+#: rag-engine b1faa09 added two fields at values that keep the label: ``unicode_form="NFKD"``
+#: is the text form of every cut before it (NFKC is v3 only), and ``cleanup_max_passes`` repeats
+#: ChunkNorris's base64 cleanup until it settles, which re-cuts only a text that one pass did
+#: not settle (a base64 image nested in another, or one whose removal leaves whitespace at an
+#: end or three line breaks). The engine keeps the meaning of the v2 label across that commit
+#: (its CHANGELOG, Compatibility); the label is kept with it, a decision recorded in MIGRATION.md.
 PRODUCTION_CUT = {
+    "cleanup_max_passes": 32,
     "context_header": True,
     "context_max_tokens": 120,
     "hard_max_chunk_word_count": 400,
@@ -293,6 +301,7 @@ PRODUCTION_CUT = {
     "repeat_head_max_tokens": 120,
     "repeat_year_row_alone": True,
     "table_rows_per_chunk": None,
+    "unicode_form": "NFKD",
     "year_row_label_max_chars": 48,
     "year_row_label_max_words": 6,
 }

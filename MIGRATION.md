@@ -644,3 +644,36 @@ in a collection created before.
 Install: the version number did not change, so use
 `pip install --force-reinstall --no-deps "$(grep -o '"myopenfund-rag-engine[^"]*"' pyproject.toml | tr -d '"')"`,
 then `python tools/check_engine_pin.py`.
+
+## rag-engine `b1faa09`: fractions kept in the stored text (2026-12)
+
+The engine pin moves from `afbda38` (the head of rag-engine PR #21) to rag-engine main at PR #27.
+What it brings to this repository:
+
+- **Fractions and superscripts in the stored text** (rag-engine #24): `text` and `context` keep
+  `4¼`, `10²` where ChunkNorris's NFKD gave `41⁄4`, `102`. The cut, the point ids, the embedded text,
+  so the dense vectors and the BM25 terms, are the ones of before, and the labels `v1` and
+  `v2+min_words=0+year_row_alone` keep their meaning: points ingested before and after share a
+  collection. A point already stored keeps its old text until its document is written again
+  (`reembed` for named documents). Checked on the central-bank corpus (v1, OCR off, two random
+  samples of local PDFs): of 6,700
+  documents (179,712 chunks), 641 (about 10%) differ in stored text alone, none in its cut or
+  embedded text, and one fails the same way under both commits. The company filings were not
+  measured (their files are on the NAS); the engine's two v2 exceptions are a caller title holding
+  such a character and a run without spaces longer than the token cap that holds one.
+- **A base64 image nested in another one no longer costs a page** (rag-engine #25): a text that one
+  cleanup pass did not settle is cut differently, v1 and v2 alike. A PDF does not take this path
+  (only Markdown, text, PPTX and `chunk_markdown` do), so the central-bank PDFs are untouched; the
+  company sections (`chunk_markdown`) are, and were not measured. A text that settles in one pass is
+  cut as before. Before the next company embed, `grep -l ';base64,'` over the company Markdown says
+  how many filings could be cut differently under the same label; if many, reconsider the label.
+- The v3 profile (NFKC text, rag-engine #26 and #27) is not used here.
+- The review fixes of rag-engine #21 (#22): payload indexes on the qdrant-client floor. Its
+  caveats: the on-disk default layout needs a Qdrant server 1.11 or later (only 1.20 is tested), and
+  an unfiltered dense search over 12.5M points timed out at 60 s.
+- A coverage refusal's message now names the characters of the failing section ("characters s-e"),
+  in `refused_coverage` and `coverage-refusals.jsonl` too.
+
+Nothing is embedded again and no collection changes. Install: the version number did not change, so use
+`pip install --force-reinstall --no-deps "$(grep -o '"myopenfund-rag-engine[^"]*"' pyproject.toml | tr -d '"')"`,
+then `python tools/check_engine_pin.py`.

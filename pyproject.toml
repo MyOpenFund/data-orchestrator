@@ -17,9 +17,15 @@ keywords = ["rag", "ingestion", "qdrant", "embeddings", "central-bank"]
 # distribution myopenfund-rag-engine since 0.3.0), pinned by commit: the engine
 # decides point ids, payloads and where documents are cut, so a new commit is
 # taken on purpose, with tests/test_engine_parity.py and tests/test_routing.py
-# (supported extensions) as the guards. The commit pinned today is
-# rag-engine PR #21 (a hybrid collection on disk by default, its payload
-# indexes placed by the layout), on top of PR #20 (the coverage gate no longer
+# (supported extensions) as the guards. The commit pinned today is rag-engine
+# main at PR #27 (b1faa09), which brings: PR #26 and #27 (the v3 NFKC chunking
+# profile and the "v3+..." labels; not used here, v1 and v2 unchanged), PR #25
+# (a base64 image nested in another one no longer costs a page), PR #24
+# (fractions and superscripts kept in the stored text and context; ids, cut
+# and vectors unchanged but for two v2 exceptions, see MIGRATION.md), PR #22
+# (the review fixes of #21: payload indexes on the qdrant-client floor), on top of PR #21 (a hybrid collection on disk by
+# default, its payload indexes placed by the layout; pinned before as its
+# branch head afbda38), on top of PR #20 (the coverage gate no longer
 # refuses a filing that
 # lost nothing, and long paragraphs marked as headings are kept; the chunks of
 # the filings accepted before are unchanged), on top of 0.3.1 (a table's years
@@ -43,7 +49,7 @@ keywords = ["rag", "ingestion", "qdrant", "embeddings", "central-bank"]
 dependencies = [
     "psycopg2-binary>=2.9",
     "vault-contract @ git+https://github.com/MyOpenFund/vault@71ccba88a643ccfbe2b2fcdd26ded9d53fd2bee7#subdirectory=contract",
-    "myopenfund-rag-engine[ingest,onnx,torch] @ git+https://github.com/MyOpenFund/rag-engine@afbda385dd641778f70e02e362c7ae88a37ba561",
+    "myopenfund-rag-engine[ingest,onnx,torch] @ git+https://github.com/MyOpenFund/rag-engine@b1faa09cb1347c9ed3b3c0294ed6f56e58ed481b",
 ]
 
 [project.optional-dependencies]
