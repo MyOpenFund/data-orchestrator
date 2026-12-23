@@ -1,0 +1,587 @@
+"""reembed: delete named documents' points and ledger rows, then ingest them again."""
+from __future__ import annotations
+
+import pytest
+
+from data_orchestrator import policy
+from data_orchestrator import reembed as re_
+from data_orchestrator.sources import vault as vault_source
+from data_orchestrator.vault import VaultLedger
+
+COLLECTION = "c-test"
+CORPUS = "central-bank"
+
+
+# ---------------------------------------------------------------------------
+# Small pieces
+# ---------------------------------------------------------------------------
+def test_parse_doc_ids_from_a_comma_list_keeps_order_and_drops_duplicates():
+    assert re_.parse_doc_ids("b, a,,b ,c") == ["b", "a", "c"]
+
+
+def test_parse_doc_ids_from_a_file(tmp_path):
+    path = tmp_path / "ids.txt"
+    path.write_text("# BIS speeches\n\nbis-1\n  bis-2  \nbis-1\n# end\n", encoding="utf-8")
+    assert re_.parse_doc_ids(f"@{path}") == ["bis-1", "bis-2"]
+
+
+@pytest.mark.parametrize("value", ["", " , ", "@"])
+def test_parse_doc_ids_refuses_an_empty_list(value):
+    with pytest.raises(ValueError):
+        re_.parse_doc_ids(value)
+
+
+def test_parse_doc_ids_refuses_a_missing_file(tmp_path):
+    with pytest.raises(ValueError, match="cannot read"):
+        re_.parse_doc_ids(f"@{tmp_path / 'nope.txt'}")
+
+
+def test_parse_doc_ids_refuses_an_id_with_a_comma_in_a_file(tmp_path):
+    path = tmp_path / "ids.txt"
+    path.write_text("a,b\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="one doc_id per line"):
+        re_.parse_doc_ids(f"@{path}")
+
+
+def test_the_cap_has_a_default_and_refuses_garbage(monkeypatch):
+    monkeypatch.delenv(policy.REEMBED_MAX_DOCS_ENV, raising=False)
+    assert policy.reembed_max_docs() == 200
+    monkeypatch.setenv(policy.REEMBED_MAX_DOCS_ENV, " 5 ")
+    assert policy.reembed_max_docs() == 5
+    for bad in ("0", "-1", "1.5", "x"):
+        monkeypatch.setenv(policy.REEMBED_MAX_DOCS_ENV, bad)
+        with pytest.raises(ValueError):
+            policy.reembed_max_docs()
+
+
+def test_the_selection_can_be_narrowed_to_doc_ids():
+    sql, params = vault_source.build_selection_sql(CORPUS, COLLECTION, doc_ids=["a", "b"])
+    assert "d.doc_id = ANY(%(doc_ids)s)" in sql and params["doc_ids"] == ["a", "b"]
+    sql, params = vault_source.build_selection_sql(CORPUS, COLLECTION)
+    assert "doc_ids" not in sql and "doc_ids" not in params
+
+
+def test_the_ledger_forgets_a_document():
+    class Conn:
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params):
+            pass
+
+        def fetchall(self):
+            return [("a",), ("b",)]
+
+    ledger = VaultLedger(Conn(), collection=COLLECTION, corpus=CORPUS,
+                         embedding_model="m", embedding_version="v")
+    ledger.forget("a")
+    ledger.forget("zz")
+    assert "a" not in ledger and "b" in ledger and len(ledger) == 1
+
+
+def test_the_selection_can_take_recorded_rows_instead_of_the_anti_join():
+    sql, _ = vault_source.build_selection_sql(CORPUS, COLLECTION, doc_ids=["a"], recorded=True)
+    assert "r.doc_id IS NOT NULL" in sql and "r.doc_id IS NULL" not in sql
+    sql, _ = vault_source.build_selection_sql(CORPUS, COLLECTION)
+    assert "r.doc_id IS NULL" in sql and "IS NOT NULL" not in sql
+
+
+def test_an_ingestion_date_reaches_every_point(tmp_path):
+    from qdrant_client import QdrantClient
+    from rag_engine.config import Settings
+    from rag_engine.store import QdrantStore
+
+    from data_orchestrator.core import run_ingest
+    from tests.test_core_engine import FakeEmbedder, _md_item
+
+    store = QdrantStore(client=QdrantClient(":memory:"), settings=Settings())
+    stats = run_ingest([_md_item(tmp_path)], collection=COLLECTION, store=store,
+                       embedder=FakeEmbedder(), ingestion_date="2026-12-23T09:00:00+00:00")
+    points, _ = store.client.scroll(COLLECTION, limit=100, with_payload=True)
+    assert stats.docs_ingested == 1 and points
+    assert {p.payload["ingestion_date"] for p in points} == {"2026-12-23T09:00:00+00:00"}
+
+
+# ---------------------------------------------------------------------------
+# Planning and writing (local-mode Qdrant, the engine's fake embedder, real chunking)
+# ---------------------------------------------------------------------------
+from qdrant_client import QdrantClient  # noqa: E402
+from rag_engine.config import Settings  # noqa: E402
+from rag_engine.store import QdrantStore  # noqa: E402
+
+from data_orchestrator.core import SourceItem, run_ingest  # noqa: E402
+from tests.test_core_engine import FakeEmbedder  # noqa: E402
+
+OLD = "2026-11-17T10:00:00"
+NEW = "2026-12-23T09:00:00+00:00"
+PARA = ("This is a substantial paragraph about monetary policy with enough words to make the "
+        "chunker produce a chunk of its own. It talks about rates, inflation and the outlook, "
+        "and it keeps going for a while so that the minimum chunk length is met. ")
+
+
+def write_md(path, paragraphs):
+    path.write_text("# Speech\n\n" + "\n\n".join(PARA * 3 for _ in range(paragraphs)) + "\n",
+                    encoding="utf-8")
+    return path
+
+
+def write_pdf(path, pages_text):
+    """One string per page ("" = a blank page)."""
+    import fitz
+
+    doc = fitz.open()
+    for text in pages_text:
+        page = doc.new_page()
+        if text:
+            page.insert_textbox(fitz.Rect(50, 50, 550, 800), text, fontsize=9)
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def item(path, doc_id, corpus=CORPUS):
+    return SourceItem(doc_id=doc_id, path=path,
+                      payload={"corpus": corpus, "source_code": "bis", "sha256": "ff"})
+
+
+def make_store():
+    store = QdrantStore(client=QdrantClient(":memory:"), settings=Settings())
+    store.ensure_collection(COLLECTION, 8)
+    return store
+
+
+def seed(store, items):
+    run_ingest(items, collection=COLLECTION, store=store, embedder=FakeEmbedder(),
+               ingestion_date=OLD)
+
+
+def points_of(store, doc_id=None):
+    pts, _ = store.client.scroll(COLLECTION, limit=10_000, with_payload=True)
+    return [p for p in pts if doc_id is None or p.payload.get("doc_id") == doc_id]
+
+
+class Ledger:
+    """The real ledger's interface: (corpus, doc_id) recorded with chunk counts."""
+
+    def __init__(self, recorded=None, fail_on=()):
+        self.recorded = dict(recorded or {})
+        self.marks = []
+        self.fail_on = set(fail_on)
+
+    def __contains__(self, doc_id):
+        return doc_id in self.recorded
+
+    def __len__(self):
+        return len(self.recorded)
+
+    def mark(self, doc_id, chunks, payload=None):
+        if doc_id in self.fail_on:
+            self.fail_on.discard(doc_id)
+            raise RuntimeError("ledger write failed")
+        self.recorded[doc_id] = chunks
+        self.marks.append((doc_id, chunks))
+
+
+class Vault:
+    """The three planning queries; ``documents``: doc_id -> deleted_at."""
+
+    def __init__(self, recorded, *, elsewhere=(), documents=None):
+        self.recorded = dict(recorded)
+        self.elsewhere = set(elsewhere)
+        self.documents = ({d: None for d in recorded} if documents is None else dict(documents))
+        self.executed = []
+
+    def cursor(self):
+        vault = self
+
+        class Cur:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, params):
+                vault.executed.append(sql)
+                assert sql.lstrip().upper().startswith("SELECT")
+                wanted = params["doc_ids"]
+                if sql is re_.LEDGER_SQL:
+                    self.rows = [(d, n) for d, n in vault.recorded.items() if d in wanted]
+                elif sql is re_.OTHER_CORPUS_SQL:
+                    self.rows = [(d,) for d in vault.elsewhere if d in wanted]
+                elif sql is re_.DOCUMENTS_SQL:
+                    self.rows = [(d, x) for d, x in vault.documents.items() if d in wanted]
+                else:
+                    raise AssertionError(sql)
+
+            def fetchall(self):
+                return self.rows
+
+        return Cur()
+
+    def rollback(self):
+        pass
+
+    def commit(self):
+        raise AssertionError("planning never commits")
+
+
+def selection(items_by_id, refused=()):
+    seen = {}
+
+    def iter_items(conn, corpus, collection, *, refused: list, doc_ids, recorded,
+                   supported_mimes=None):
+        seen.update(corpus=corpus, collection=collection, doc_ids=doc_ids, recorded=recorded)
+        for doc_id in doc_ids:
+            if doc_id in refused_ids:
+                refused.append(doc_id)
+            elif doc_id in items_by_id:
+                yield items_by_id[doc_id]
+    refused_ids = set(refused)
+    iter_items.seen = seen
+    return iter_items
+
+
+def plan(vault, store, ids, items_by_id, refused=()):
+    sel = selection(items_by_id, refused)
+    targets = re_.plan_targets(vault, store, corpus=CORPUS, collection=COLLECTION,
+                               doc_ids=ids, iter_items=sel)
+    assert sel.seen["recorded"] is True and sel.seen["doc_ids"] == list(ids)
+    return {t.doc_id: t for t in targets}
+
+
+def test_planning_accepts_recorded_live_documents_and_counts_their_points(tmp_path):
+    store = make_store()
+    a = item(write_md(tmp_path / "a.md", 3), "a")
+    seed(store, [a])
+    targets = plan(Vault({"a": 3}), store, ["a"], {"a": a})
+    assert targets["a"].refusal == "" and targets["a"].points_before == len(points_of(store))
+    assert targets["a"].chunk_count == 3
+
+
+def test_planning_refuses_every_bad_id_and_says_why(tmp_path):
+    store = make_store()
+    ok = item(write_md(tmp_path / "ok.md", 1), "ok")
+    gone = item(tmp_path / "gone.md", "gone")  # file never written
+    mixed = item(write_md(tmp_path / "mixed.md", 1), "mixed")
+    bare = item(write_md(tmp_path / "bare.md", 1), "bare")
+    seed(store, [ok, mixed, item(mixed.path, "mixed", corpus="company"), bare])
+    store.client.set_payload(COLLECTION, payload={"corpus": None},
+                             points=[p.id for p in points_of(store, "bare")][:1])
+    vault = Vault({"ok": 1, "gone": 1, "mixed": 1, "bare": 1, "dup": 1, "del": 1, "row": 1,
+                   "unsup": 1, "path": 1},
+                  elsewhere={"dup", "theirs"},
+                  documents={"ok": None, "gone": None, "mixed": None, "bare": None, "dup": None,
+                             "del": OLD, "unsup": None, "path": None, "theirs": None})
+    ids = ["ok", "unknown", "theirs", "dup", "del", "row", "unsup", "path", "gone", "mixed",
+           "bare"]
+    targets = plan(vault, store, ids,
+                   {"ok": ok, "gone": gone, "mixed": mixed, "bare": bare}, refused={"path"})
+    why = {d: t.refusal for d, t in targets.items()}
+    assert why["ok"] == ""
+    assert "not recorded" in why["unknown"]
+    assert "under another corpus only" in why["theirs"]
+    assert "also recorded" in why["dup"]
+    assert "deleted" in why["del"]
+    assert why["row"] == "no documents row"
+    assert "cannot read" in why["unsup"]
+    assert "local_path refused" in why["path"]
+    assert "file missing" in why["gone"]
+    assert "another corpus" in why["mixed"] and "another corpus" in why["bare"]
+    assert list(targets) == ids
+
+
+def test_planning_refuses_a_missing_collection_without_creating_it(tmp_path):
+    store = QdrantStore(client=QdrantClient(":memory:"), settings=Settings())
+    with pytest.raises(re_.ReembedRefused, match="does not exist"):
+        re_.plan_targets(Vault({}), store, corpus=CORPUS, collection=COLLECTION,
+                         doc_ids=["a"], iter_items=selection({}))
+    assert not store.client.collection_exists(COLLECTION)
+
+
+def reembed(store, targets, ledger, **kw):
+    return re_.run_reembed(targets, inner_ledger=ledger, store=store, collection=COLLECTION,
+                           corpus=CORPUS, ingestion_date=NEW, embedder=FakeEmbedder(), **kw)
+
+
+def ready(vault, store, ids, items_by_id):
+    targets = re_.plan_targets(vault, store, corpus=CORPUS, collection=COLLECTION, doc_ids=ids,
+                               iter_items=selection(items_by_id))
+    assert all(not t.refusal for t in targets), [t.refusal for t in targets]
+    return targets
+
+
+def test_a_reprint_with_fewer_chunks_leaves_no_stale_point(tmp_path):
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 6)
+    other = item(write_md(tmp_path / "o.md", 2), "other")
+    seed(store, [item(path, "s"), other])
+    before_other = {p.id: p.payload for p in points_of(store, "other")}
+    n_old = len(points_of(store, "s"))
+    write_md(path, 2)  # the re-print: shorter
+    ledger = Ledger({"s": n_old, "other": len(before_other)})
+    targets = ready(Vault(ledger.recorded), store, ["s"], {"s": item(path, "s")})
+    stats, rows = reembed(store, targets, ledger)
+    new = points_of(store, "s")
+    assert 0 < len(new) < n_old
+    assert {p.payload["ingestion_date"] for p in new} == {NEW}
+    assert ledger.marks == [("s", len(new))]
+    assert rows["s"].status == "reembedded" and rows["s"].stale_deleted == n_old - len(new)
+    assert {p.id: p.payload for p in points_of(store, "other")} == before_other
+    assert stats.docs_ingested == 1
+
+
+def section(n, tag):
+    return "\n\n".join(f"Section {tag}{i}. " + PARA.replace("monetary", f"{tag}{i} monetary") * 2
+                       for i in range(n))
+
+
+def test_a_reprint_whose_chunks_move_pages_leaves_no_stale_point(tmp_path):
+    store = make_store()
+    path = write_pdf(tmp_path / "p.pdf", [section(3, "a"), section(3, "b")])
+    seed(store, [item(path, "p")])
+    old_ids = {p.id for p in points_of(store, "p")}
+    assert len(old_ids) == 2
+    write_pdf(path, [section(3, "a") + "\n\n" + section(3, "b")])  # one page now
+    ledger = Ledger({"p": len(old_ids)})
+    targets = ready(Vault(ledger.recorded), store, ["p"], {"p": item(path, "p")})
+    _stats, rows = reembed(store, targets, ledger)
+    new = points_of(store, "p")
+    assert {p.id for p in new} - old_ids  # a chunk landed under another id...
+    assert {p.payload["ingestion_date"] for p in new} == {NEW}  # ...and no old point is left
+    assert len(new) == 2 and rows["p"].stale_deleted == 1
+
+
+def test_the_first_failure_stops_the_run_and_the_rest_is_untouched(tmp_path):
+    store = make_store()
+    paths = {d: write_md(tmp_path / f"{d}.md", 2) for d in "abc"}
+    seed(store, [item(p, d) for d, p in paths.items()])
+    before_c = {p.id: p.payload for p in points_of(store, "c")}
+    ledger = Ledger({d: 2 for d in "abc"}, fail_on={"b"})
+    targets = ready(Vault(ledger.recorded), store, list("abc"),
+                    {d: item(p, d) for d, p in paths.items()})
+    with pytest.raises(re_.ReembedStopped, match="'b'") as info:
+        reembed(store, targets, ledger)
+    rows = info.value.reembed_rows
+    assert [rows[d].status for d in "abc"] == ["reembedded", "failed", "not-reached"]
+    assert info.value.ingest_stats.docs_ingested == 1
+    assert {p.id: p.payload for p in points_of(store, "c")} == before_c
+
+
+def test_a_crash_before_the_stale_delete_is_finished_by_a_rerun(tmp_path):
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 5)
+    seed(store, [item(path, "s")])
+    write_md(path, 2)
+    ledger = Ledger({"s": len(points_of(store, "s"))})
+    targets = ready(Vault(ledger.recorded), store, ["s"], {"s": item(path, "s")})
+
+    def crash(*a, **k):
+        raise ConnectionError("Qdrant went away")
+
+    with pytest.raises(re_.ReembedStopped):
+        reembed(store, targets, ledger, delete=crash)
+    assert ledger.marks == []  # not recorded: the old row stays, rag_ingestions ⊆ Qdrant
+    assert {p.payload["ingestion_date"] for p in points_of(store, "s")} == {OLD, NEW}
+
+    targets = ready(Vault(ledger.recorded), store, ["s"], {"s": item(path, "s")})
+    _stats, rows = reembed(store, targets, ledger)
+    assert {p.payload["ingestion_date"] for p in points_of(store, "s")} == {NEW}
+    assert rows["s"].status == "reembedded" and ledger.marks == [("s", len(points_of(store, "s")))]
+
+
+def test_an_empty_reprint_of_a_document_with_chunks_stops_and_keeps_it(tmp_path):
+    store = make_store()
+    path = write_pdf(tmp_path / "e.pdf", [PARA * 4])
+    seed(store, [item(path, "e")])
+    before = {p.id: p.payload for p in points_of(store, "e")}
+    write_pdf(path, [""])  # no text layer this time
+    ledger = Ledger({"e": len(before)})
+    targets = ready(Vault(ledger.recorded), store, ["e"], {"e": item(path, "e")})
+    with pytest.raises(re_.EmptyReprintError) as info:
+        reembed(store, targets, ledger)
+    assert info.value.reembed_rows["e"].status == "stopped-empty"
+    assert {p.id: p.payload for p in points_of(store, "e")} == before and ledger.marks == []
+
+
+def test_the_guard_runs_before_each_document(tmp_path):
+    store = make_store()
+    paths = {d: write_md(tmp_path / f"{d}.md", 1) for d in "ab"}
+    seed(store, [item(p, d) for d, p in paths.items()])
+    ledger = Ledger({d: 1 for d in "ab"})
+    targets = ready(Vault(ledger.recorded), store, list("ab"),
+                    {d: item(p, d) for d, p in paths.items()})
+    calls = []
+    reembed(store, targets, ledger, guard=lambda: calls.append(len(ledger.marks)))
+    assert calls == [0, 1]
+
+
+def test_a_refused_target_is_never_written(tmp_path):
+    store = make_store()
+    targets = [re_.Target("x", 1, 0, None, refusal="not recorded")]
+    with pytest.raises(ValueError, match="refused"):
+        reembed(store, targets, Ledger({"x": 1}))
+
+
+def test_the_csv_has_one_row_per_doc_id(tmp_path):
+    rows = [re_.Row("a", 3, 3, 2, 1, "reembedded"), re_.Row("b", 1, 1)]
+    path = tmp_path / "r.csv"
+    re_.write_csv(path, rows)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == ",".join(re_.CSV_COLUMNS)
+    assert lines[1].startswith("a,3,3,2,1,reembedded") and lines[2].startswith("b,1,1,,,not-reached")
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+from data_orchestrator import cli  # noqa: E402
+
+
+@pytest.fixture
+def cli_env(monkeypatch, tmp_path):
+    """The CLI around a local-mode store, the engine's fake embedder, a planning
+    vault and a recording ledger; the locks and the contract check recorded."""
+    import data_orchestrator.core as core
+    import data_orchestrator.vault as vault_mod
+    from data_orchestrator.sources import vault as vault_source
+
+    monkeypatch.setenv("DATA_ORCHESTRATOR_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("DATA_ORCHESTRATOR_EMBEDDING_MODEL", "intfloat/multilingual-e5-base")
+    store = make_store()
+    env = type("Env", (), {})()
+    env.store, env.items, env.calls = store, {}, []
+    env.ledger = Ledger()
+    env.vault = Vault({})
+    env.vault.close = lambda: env.calls.append("close")
+    env.vault.closed = 0
+    monkeypatch.setattr(vault_mod, "connect", lambda: env.vault)
+    monkeypatch.setattr(vault_mod, "require_contract_schema", lambda conn: env.calls.append("contract"))
+    monkeypatch.setattr(vault_mod, "require_ledger_points",
+                        lambda conn, st, coll: env.calls.append("ledger-points"))
+    monkeypatch.setattr(vault_mod, "lock_ingestion",
+                        lambda conn, coll, holder: env.calls.append(("lock", coll, holder)))
+    monkeypatch.setattr(vault_mod, "check_ingestion_lock",
+                        lambda conn, coll, holder: env.calls.append("guard"))
+    monkeypatch.setattr(vault_mod, "insert_run_report",
+                        lambda conn, rep: env.calls.append(("report", rep)))
+
+    def make_ledger(conn, collection, corpus, embedding_model, embedding_version):
+        env.ledger.recorded = dict(env.vault.recorded)
+        return env.ledger
+
+    monkeypatch.setattr(vault_mod, "VaultLedger", make_ledger)
+    monkeypatch.setattr(vault_source, "iter_items", lambda *a, **k: selection(env.items)(*a, **k))
+    monkeypatch.setattr(core, "build_store", lambda settings: store)
+    monkeypatch.setattr(core, "build_embedder", lambda settings: FakeEmbedder())
+    monkeypatch.setattr(cli, "build_store", lambda settings: store, raising=False)
+    return env
+
+
+def seeded(env, tmp_path, ids, paragraphs=4):
+    paths = {d: write_md(tmp_path / f"{d}.md", paragraphs) for d in ids}
+    seed(env.store, [item(p, d) for d, p in paths.items()])
+    env.vault.recorded = {d: len(points_of(env.store, d)) for d in ids}
+    env.vault.documents = {d: None for d in ids}
+    env.items = {d: item(p, d) for d, p in paths.items()}
+    return paths
+
+
+def run_cli(*extra):
+    return cli.main(["reembed", "--corpus", CORPUS, "--collection", COLLECTION, *extra])
+
+
+def test_cli_dry_run_lists_what_it_would_do_and_writes_nothing(cli_env, tmp_path, capsys):
+    seeded(cli_env, tmp_path, ["a", "b"])
+    before = {p.id: p.payload for p in points_of(cli_env.store)}
+    out_csv = tmp_path / "r.csv"
+    assert run_cli("--doc-ids", "a,b", "--csv", str(out_csv)) == 0
+    out = capsys.readouterr().out
+    assert "dry run" in out and "would re-embed 2 document(s)" in out
+    assert {p.id: p.payload for p in points_of(cli_env.store)} == before
+    assert not any(isinstance(c, tuple) and c[0] in ("lock", "report") for c in cli_env.calls)
+    assert out_csv.read_text(encoding="utf-8").count("would-reembed") == 2
+
+
+def test_cli_write_reembeds_takes_the_ingestion_lock_and_reports(cli_env, tmp_path, capsys):
+    paths = seeded(cli_env, tmp_path, ["a", "b"], paragraphs=6)
+    write_md(paths["a"], 2)
+    assert run_cli("--doc-ids", "a,b", "--write") == 0
+    assert ("lock", COLLECTION, "reembed") in cli_env.calls
+    assert cli_env.calls.index("contract") < cli_env.calls.index("guard")
+    assert cli_env.calls.count("guard") == 2
+    (rep,) = [c[1] for c in cli_env.calls if isinstance(c, tuple) and c[0] == "report"]
+    assert rep["command"] == "reembed" and rep["outcome"] == "ok" and rep["totals"]["docs_new"] == 2
+    assert {p.payload["ingestion_date"] for p in points_of(cli_env.store)} != {OLD}
+    assert len({p.payload["ingestion_date"] for p in points_of(cli_env.store)}) == 1
+    assert [d for d, _ in cli_env.ledger.marks] == ["a", "b"]
+    (path,) = (tmp_path / "state").glob(f"reembed-{COLLECTION}-*.csv")
+    assert path.read_text(encoding="utf-8").count("reembedded") == 2
+
+
+def test_cli_refuses_before_any_write_and_names_every_bad_id(cli_env, tmp_path, capsys):
+    seeded(cli_env, tmp_path, ["a"])
+    before = {p.id: p.payload for p in points_of(cli_env.store)}
+    assert run_cli("--doc-ids", "a,nope,also-nope", "--write") == 2
+    err = capsys.readouterr().err
+    assert "nope" in err and "also-nope" in err and "not recorded" in err
+    assert {p.id: p.payload for p in points_of(cli_env.store)} == before
+    assert cli_env.ledger.marks == []
+
+
+def test_cli_a_stopped_run_writes_a_failed_report_and_exits_1(cli_env, tmp_path, capsys):
+    seeded(cli_env, tmp_path, ["a", "b"])
+    cli_env.ledger.fail_on = {"a"}
+    assert run_cli("--doc-ids", "a,b", "--write") == 1
+    (rep,) = [c[1] for c in cli_env.calls if isinstance(c, tuple) and c[0] == "report"]
+    assert rep["command"] == "reembed" and rep["outcome"] == "failed" and "ReembedStopped" in rep["fatal"]
+    assert "error: fatal: ReembedStopped" in capsys.readouterr().err
+    (path,) = (tmp_path / "state").glob(f"reembed-{COLLECTION}-*.csv")
+    text = path.read_text(encoding="utf-8")
+    assert "failed" in text and "not-reached" in text
+
+
+def test_cli_the_cap_refuses_a_long_list(cli_env, monkeypatch, capsys):
+    monkeypatch.setenv(policy.REEMBED_MAX_DOCS_ENV, "2")
+    assert run_cli("--doc-ids", "a,b,c") == 2
+    assert "DATA_ORCHESTRATOR_REEMBED_MAX_DOCS" in capsys.readouterr().err
+
+
+def test_cli_a_hybrid_collection_is_refused_before_any_connection(cli_env, monkeypatch, capsys):
+    import data_orchestrator.vault as vault_mod
+
+    monkeypatch.setattr(vault_mod, "connect", lambda: pytest.fail("connected"))
+    assert cli.main(["reembed", "--corpus", "company", "--collection", "company-e5b-v2",
+                     "--doc-ids", "x"]) == 2
+    assert "plan / embed / load" in capsys.readouterr().err
+
+
+def test_cli_a_missing_collection_is_refused(cli_env, capsys):
+    assert cli.main(["reembed", "--corpus", CORPUS, "--collection", "nope",
+                     "--doc-ids", "a"]) == 2
+    assert "does not exist" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("extra,flag", [
+    ([], "--doc-ids"),
+    (["--doc-ids", "a", "--limit", "1"], "--limit"),
+    (["--doc-ids", "a", "--doctypes", "A3"], "--doctypes"),
+    (["--doc-ids", "a", "--include-title"], "--include-title"),
+    (["--doc-ids", "a", "--years", "2020"], "--years"),
+    (["--doc-ids", "a", "--no-resume"], "--no-resume"),
+    (["--doc-ids", ","], "--doc-ids"),
+])
+def test_cli_usage_errors(cli_env, capsys, extra, flag):
+    assert run_cli(*extra) == 2
+    assert flag in capsys.readouterr().err
+
+
+def test_doc_ids_is_still_a_sync_metadata_flag_elsewhere(capsys):
+    assert cli.main(["vault", "--doc-ids", "a"]) == 2
+    assert "only apply to" in capsys.readouterr().err

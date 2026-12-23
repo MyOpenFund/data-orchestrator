@@ -12,6 +12,7 @@ drives the rag-engine library (a dependency, see ``README.md``)::
     data-orchestrator sync-metadata --collection central-bank-e5b-v1 --write
 
     data-orchestrator reconcile --collection central-bank-e5b-v1               # read-only audit
+    data-orchestrator reembed --collection central-bank-e5b-v1 --doc-ids @ids.txt   # dry run
 
     data-orchestrator plan --corpus company --doctypes A1 --years 2016-2025 --out work.jsonl
     data-orchestrator embed --work work.jsonl --spool spool/
@@ -93,9 +94,11 @@ def state_dir() -> Path:
 
 # Selectable sources (and the two vault maintenance commands, probe and
 # sync-metadata, which take the same first positional argument).
-SOURCES = ("cb_corpus", "vault", "probe", "sync-metadata", "reconcile", "plan", "embed", "load")
+SOURCES = ("cb_corpus", "vault", "probe", "sync-metadata", "reconcile", "reembed", "plan",
+           "embed", "load")
 SYNC_METADATA = "sync-metadata"
 RECONCILE = "reconcile"
+REEMBED = "reembed"
 # The stages of a corpus with a hybrid collection (data_orchestrator.stages).
 STAGES = ("plan", "embed", "load")
 # The disk source of the company corpus, removed with the documents contract:
@@ -680,6 +683,9 @@ def main(argv: list[str] | None = None) -> int:
     # reconcile takes --csv and --page-size (and refuses the others itself).
     if args.source == RECONCILE:
         return _reconcile(args, sync_flags)
+    # reembed takes --doc-ids, --write and --csv (and refuses the others itself).
+    if args.source == REEMBED:
+        return _reembed(args, sync_flags)
     if args.source != SYNC_METADATA and sync_flags:
         print(f"error: {', '.join(sync_flags)} only apply to sync-metadata", file=sys.stderr)
         return 2
@@ -1224,6 +1230,160 @@ def _reconcile(args, sync_flags: list[str]) -> int:
               "(rows of the CSV); exit 3", file=sys.stderr)
         return 3
     return 0
+
+
+def _reembed(args, sync_flags: list[str]) -> int:
+    """``reembed``: embed named documents of a single-vector collection again
+    (``data_orchestrator.reembed``). Dry run by default: it lists what it would
+    do and writes nothing but its CSV. With ``--write``, under the ingestion
+    lock, each document is written again with this run's ``ingestion_date``,
+    its points of an earlier ingestion are deleted, then it is recorded; the
+    first failure stops the run. Exit 0 when done (or a clean dry run), 3
+    degraded, 1 stopped or fatal, 2 refused before any write."""
+    from . import reembed as rb
+    from . import vault as vault_mod
+    from .routing import EMBEDDING_VERSION, ROUTING, embedding_model_name
+
+    unsupported = [f for f in sync_flags if f not in ("--doc-ids", "--write", "--csv")] + [
+        flag for flag, given in (
+            ("--count-only", args.count_only), ("--no-vault", args.no_vault),
+            ("--no-resume", args.no_resume), ("--ledger", args.ledger is not None),
+            ("--limit", args.limit is not None),
+            ("--source-codes", args.source_codes is not None),
+            ("--doctypes", args.doctypes is not None),
+            ("--languages", args.languages is not None),
+            ("--year-min", args.year_min is not None), ("--year-max", args.year_max is not None),
+            ("--banks", args.banks is not None), ("--groups", args.groups is not None),
+            ("--root", args.root is not None),
+            ("--pipeline", args.pipeline), ("--out", args.out is not None),
+            ("--work", args.work is not None), ("--spool", args.spool is not None),
+            ("--keep-spool", args.keep_spool), ("--years", args.years is not None),
+        ) if given]
+    if unsupported:
+        print(f"error: {', '.join(unsupported)} not supported by reembed (it re-embeds the "
+              "documents named by --doc-ids)", file=sys.stderr)
+        return 2
+    if args.doc_ids is None:
+        print("error: reembed needs --doc-ids (a comma list, or @FILE with one doc_id per "
+              "line)", file=sys.stderr)
+        return 2
+    try:
+        doc_ids = rb.parse_doc_ids(args.doc_ids)
+        cap = policy.reembed_max_docs()
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if len(doc_ids) > cap:
+        print(f"error: --doc-ids names {len(doc_ids)} documents, more than "
+              f"{policy.REEMBED_MAX_DOCS_ENV}={cap}: re-embed a slice, or raise the setting",
+              file=sys.stderr)
+        return 2
+    if args.corpus is None:
+        args.corpus = "central-bank"
+    if args.corpus not in ROUTING:
+        print(f"error: unknown corpus '{args.corpus}' (known: {', '.join(sorted(ROUTING))})",
+              file=sys.stderr)
+        return 2
+    if _route_layout(args.corpus) is not None:
+        print(f"error: corpus '{args.corpus}' has a hybrid collection: reembed writes "
+              "single-vector points; re-embed those documents with plan / embed / load "
+              "(load deletes a document's stale points)", file=sys.stderr)
+        return 2
+    collection = args.collection or collection_name(args.corpus)
+    port_error = _qdrant_port_error()
+    if port_error is not None:
+        print(f"error: {port_error}", file=sys.stderr)
+        return 2
+    try:
+        settings = engine_settings()
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    ocr_error = _forced_ocr_error(args.ocr)
+    if ocr_error is not None:
+        print(f"error: {ocr_error}", file=sys.stderr)
+        return 2
+    from .core import build_store
+
+    store = build_store(settings)
+    _print_qdrant_target(getattr(store, "host", None), getattr(store, "port", None))
+    csv_path = (Path(args.csv).expanduser() if args.csv
+                else rb.default_csv_path(state_dir(), collection))
+    mode = "WRITE" if args.write else "dry run: nothing is written"
+    print(f"→ reembed: {len(doc_ids)} document(s), collection '{collection}', corpus "
+          f"'{args.corpus}' ({mode})")
+    started_at = datetime.now(timezone.utc).isoformat()
+    conn = None
+    rows = None
+    try:
+        conn = vault_mod.connect()
+        if args.write:
+            # One ingestion of the collection at a time, and no sync-metadata
+            # --write beside it (vault.lock_ingestion).
+            vault_mod.lock_ingestion(conn, collection, holder="reembed")
+        vault_mod.require_contract_schema(conn)
+        vault_mod.require_ledger_points(conn, store, collection)
+        targets = rb.plan_targets(conn, store, corpus=args.corpus, collection=collection,
+                                  doc_ids=doc_ids, supported_mimes=args.supported_mimes)
+        refused = [t for t in targets if t.refusal]
+        if refused:
+            rb.write_csv(csv_path, [rb.Row(t.doc_id, t.chunk_count, t.points_before,
+                                           status="refused" if t.refusal else "not-reached",
+                                           note=t.refusal) for t in targets])
+            for t in refused[:50]:
+                print(f"error: {t.doc_id}: {t.refusal}", file=sys.stderr)
+            print(f"error: {len(refused)} of {len(targets)} doc_id(s) refused; nothing was "
+                  f"written (CSV: {csv_path})", file=sys.stderr)
+            return 2
+        if not args.write:
+            rb.write_csv(csv_path, [rb.Row(t.doc_id, t.chunk_count, t.points_before,
+                                           status="would-reembed") for t in targets])
+            points = sum(t.points_before for t in targets)
+            print(f"Done (dry run): would re-embed {len(targets)} document(s), replacing "
+                  f"{points} point(s); --write does it. CSV: {csv_path}")
+            return 0
+        inner = vault_mod.VaultLedger(conn, collection=collection, corpus=args.corpus,
+                                      embedding_model=embedding_model_name(),
+                                      embedding_version=EMBEDDING_VERSION)
+        _print_ocr_state(settings, args.ocr)
+        stats, rows = rb.run_reembed(
+            targets, inner_ledger=inner, store=store, collection=collection,
+            corpus=args.corpus, ingestion_date=started_at, settings=settings,
+            guard=_lock_guard(vault_mod, conn, collection, "reembed"),
+            on_progress=_make_progress(args.progress_every))
+        rb.write_csv(csv_path, list(rows.values()))
+        _print_summary(stats)
+        print(f"  CSV                : {csv_path}")
+        rep = _build_report("reembed", stats, started_at, corpus=args.corpus,
+                            ratio=args.degraded_ratio)
+        try:
+            vault_mod.insert_run_report(conn, rep)
+        except Exception as exc:  # noqa: BLE001 — report write never masks the run's own outcome
+            print(f"warning: failed to write run report to vault: {exc}", file=sys.stderr)
+        return rep["exit_code"]
+    except rb.ReembedRefused as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001 — fatal: best-effort report, honest exit code
+        rows = getattr(exc, "reembed_rows", rows)
+        if rows:
+            try:
+                rb.write_csv(csv_path, list(rows.values()))
+            except OSError as csv_exc:
+                print(f"warning: failed to write the CSV: {csv_exc}", file=sys.stderr)
+        if args.write:
+            stats = interrupted_stats(exc)
+            rep = _fatal_report("reembed", started_at, exc, corpus=args.corpus, stats=stats)
+            if conn is not None:
+                _insert_fatal_report(vault_mod, conn, rep)
+            _print_interrupted_summary(stats)
+        print(f"error: fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
+        if rows:
+            print(f"  CSV: {csv_path}", file=sys.stderr)
+        return 1
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _sync_advice(exc: BaseException, collection: str) -> str:

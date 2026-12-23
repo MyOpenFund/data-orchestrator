@@ -254,6 +254,12 @@ class VaultLedger:
     def __len__(self) -> int:
         return len(self._done)
 
+    def forget(self, doc_id: str) -> None:
+        """Drop ``doc_id`` from the resume set: its ``rag_ingestions`` row was
+        deleted (``reembed``), so the run writes it again. The vault is not
+        touched."""
+        self._done.discard(doc_id)
+
     def mark(self, doc_id: str, chunks: int, payload: dict | None = None) -> None:
         payload = payload or {}
         source_code = payload.get("source_code")
