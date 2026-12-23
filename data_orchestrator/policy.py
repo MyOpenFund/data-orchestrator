@@ -45,6 +45,30 @@ REPORT_DOC_IDS_ENV = "DATA_ORCHESTRATOR_REPORT_DOC_IDS"
 DEFAULT_REPORT_DOC_IDS = 20
 
 
+REEMBED_MAX_DOCS_ENV = "DATA_ORCHESTRATOR_REEMBED_MAX_DOCS"
+# Default (configurable through REEMBED_MAX_DOCS_ENV): the most doc_ids one
+# ``reembed`` run accepts. Each one is written again and its older points
+# deleted: a bound against a wrong list (a whole corpus pasted instead of a
+# slice).
+DEFAULT_REEMBED_MAX_DOCS = 200
+
+
+def reembed_max_docs() -> int:
+    """The most doc_ids a ``reembed`` run accepts. Unset or blank ->
+    :data:`DEFAULT_REEMBED_MAX_DOCS`.
+
+    Raises ``ValueError`` (caller turns it into exit 2) for a value that is not
+    a whole number >= 1 (surrounding whitespace ignored).
+    """
+    raw = os.environ.get(REEMBED_MAX_DOCS_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_REEMBED_MAX_DOCS
+    text = raw.strip()
+    if not text.isascii() or not text.isdigit() or int(text) < 1:
+        raise ValueError(f"{REEMBED_MAX_DOCS_ENV}={raw!r} is not a whole number >= 1")
+    return int(text)
+
+
 def degraded_failure_ratio() -> float:
     """The configured threshold. Unset or blank -> default.
 

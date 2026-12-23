@@ -83,6 +83,8 @@ def _where(
     year_min: int | None = None,
     year_max: int | None = None,
     languages: Sequence[str] | None = None,
+    doc_ids: Sequence[str] | None = None,
+    recorded: bool = False,
 ) -> tuple[list[str], dict]:
     """Candidate clauses (without the supported-type term) and their params.
 
@@ -93,7 +95,10 @@ def _where(
         supported_mimes = supported_mime_types()
     else:
         supported_mimes = validate_mimes(supported_mimes, origin="supported_mimes")
-    clauses = ["d.corpus = %(corpus)s", "d.deleted_at IS NULL", "r.doc_id IS NULL"]
+    # recorded: the rows already in the collection's ledger instead of the
+    # anti-join (reembed writes recorded documents again).
+    clauses = ["d.corpus = %(corpus)s", "d.deleted_at IS NULL",
+               "r.doc_id IS NOT NULL" if recorded else "r.doc_id IS NULL"]
     params: dict = {
         "corpus": corpus, "collection": collection,
         "supported_mimes": list(supported_mimes),
@@ -114,6 +119,9 @@ def _where(
     if languages:
         clauses.append("d.language = ANY(%(languages)s)")
         params["languages"] = list(languages)
+    if doc_ids is not None:
+        clauses.append("d.doc_id = ANY(%(doc_ids)s)")
+        params["doc_ids"] = list(doc_ids)
     return clauses, params
 
 

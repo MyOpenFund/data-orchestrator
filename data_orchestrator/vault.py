@@ -254,6 +254,7 @@ class VaultLedger:
     def __len__(self) -> int:
         return len(self._done)
 
+
     def mark(self, doc_id: str, chunks: int, payload: dict | None = None) -> None:
         payload = payload or {}
         source_code = payload.get("source_code")

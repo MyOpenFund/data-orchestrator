@@ -1744,7 +1744,7 @@ def test_the_removed_company_source_is_not_offered_in_the_help(capsys):
     with pytest.raises(SystemExit):
         cli.main(["--help"])
     usage = capsys.readouterr().out
-    assert ("{cb_corpus,vault,probe,sync-metadata,reconcile,plan,embed,load}" in usage
+    assert ("{cb_corpus,vault,probe,sync-metadata,reconcile,reembed,plan,embed,load}" in usage
             and "company," not in usage)
 
 

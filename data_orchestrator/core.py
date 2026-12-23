@@ -372,6 +372,7 @@ def ingest_item(
     ocr: str = "auto",
     ocr_languages: str = "eng",
     batch_size: int | None = None,
+    ingestion_date: str | None = None,
 ) -> int:
     """Chunk, embed and write one document. Returns chunks written.
 
@@ -383,12 +384,14 @@ def ingest_item(
     OCR) returns 0: the "empty document" case, not an error.
 
     ``batch_size=None`` leaves the store's own (``RAG_ENGINE_BATCH_SIZE``).
-    Errors are the engine's, raised unchanged.
+    ``ingestion_date`` is the timestamp written on every point (``None``: the
+    engine's, the time of the call). Errors are the engine's, raised unchanged.
     """
     result = ingest_document(
         item.path, item.doc_id, item.payload,
         collection=collection, store=store, embedder=embedder,
         ocr=ocr, ocr_languages=ocr_languages, batch_size=batch_size,
+        ingestion_date=ingestion_date,
     )
     return result.chunks
 
@@ -409,6 +412,7 @@ def run_ingest(
     settings: Settings | None = None,
     guard: Optional[Callable[[], None]] = None,
     layout: CollectionLayout | None = None,
+    ingestion_date: str | None = None,
 ) -> IngestStats:
     """Ingest a stream of items into ``collection``.
 
@@ -460,6 +464,10 @@ def run_ingest(
     ``company-e5b-v2``) raises ``ValueError`` before the store, the embedder
     or the collection are touched. That collection is written by the plan /
     embed / load stages, which call :func:`prepare_collection` with it.
+
+    ``ingestion_date`` is written on every point of every document of the run
+    (``None``: the engine stamps each document with the time of its call);
+    ``reembed`` tells its new points from a document's old ones by it.
     """
     if layout is not None:
         raise ValueError(
@@ -512,7 +520,7 @@ def run_ingest(
                     item, collection,
                     store=store, embedder=embedder,
                     ocr=ocr, ocr_languages=settings.ocr_languages,
-                    batch_size=batch_size,
+                    batch_size=batch_size, ingestion_date=ingestion_date,
                 )
                 if ledger is not None:
                     ledger.mark(item.doc_id, n, payload=item.payload)

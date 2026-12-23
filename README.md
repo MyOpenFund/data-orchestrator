@@ -71,6 +71,7 @@ data-orchestrator/
     probe.py                 # facts probe (has_text_layer / page_count) for OCR policy
     sync_metadata.py         # sync-metadata: vault date metadata -> Qdrant payloads, no re-embedding
     reconcile.py             # reconcile: read-only audit of a collection against rag_ingestions and the vault
+    reembed.py               # reembed: write named documents again, delete their stale points
     stages.py                 # company filings: plan / embed / load (work list, spool, hybrid collection)
     cli.py                    # console entrypoint (`data-orchestrator`)
     sources/
@@ -163,6 +164,7 @@ the `vault` source:
    | `RAG_ENGINE_SPARSE_MODEL` / `RAG_ENGINE_SPARSE_MODEL_REVISION` / `RAG_ENGINE_SPARSE_LANGUAGE` / `RAG_ENGINE_SPARSE_K` / `RAG_ENGINE_SPARSE_B` / `RAG_ENGINE_SPARSE_TOKEN_MAX_LENGTH` | leave unset (defaults `Qdrant/bm25` at the revision the engine pins, `english`, `1.2`, `0.75`, `40`): the other BM25 parameters of the company collection (read by rag-engine; recorded with the collection like `RAG_ENGINE_SPARSE_AVG_LEN`). An invalid value (an unpinned revision, `b` outside `[0, 1]`, ...) is an error on every run (exit 2) |
    | `RAG_ENGINE_MODEL_CACHE` | optional, where the pinned model files are cached (read by rag-engine): the BM25 stopword files and the e5 `tokenizer.json` of `embed`, fetched once from the Hugging Face Hub at their pinned revision and checked by SHA-256 (default: `FASTEMBED_CACHE_PATH`, else `<temporary directory>/fastembed_cache`); the torch model too. **Set it on a Mac** (e.g. `~/models`): macOS purges the temporary directory, and an offline run then finds no file |
    | `DATA_ORCHESTRATOR_DEGRADED_FAILURE_RATIO` | optional plain decimal in `[0, 1]`, default `0.10` (see [Run reports](#run-reports-and-exit-codes)); anything else is an error (exit 2) |
+   | `DATA_ORCHESTRATOR_REEMBED_MAX_DOCS` | optional whole number >= 1, default `200`: the most doc_ids one `reembed` run accepts ([Re-embedding named documents](#re-embedding-named-documents-reembed)). Anything else is an error (exit 2) |
    | `DATA_ORCHESTRATOR_REPORT_DOC_IDS` | optional whole number >= 0, default `20`: how many `doc_id`s of the documents skipped, never read, a run report names per kind (`bad_local_path_doc_ids`, `refused_contract_doc_ids`; the counts beside them are always whole; `0` names none). Anything else is an error (exit 2) |
 
    On a host without a GPU (a NAS, a CI runner), every command may print one `[W:onnxruntime:… GetPciBusId]` warning on stderr: qdrant-client imports fastembed, which loads the ONNX runtime, and the runtime logs that it found no PCI device. It is harmless; nothing reads it, and the exit code and the `error:` lines are unchanged.
@@ -728,9 +730,10 @@ changed sha256, delete before re-upsert):
   `cb_corpus` when it resumes, select by an anti-join on `rag_ingestions
   (corpus, doc_id, collection)` (or the local ledger with `--no-vault`), which
   stores no sha256: a corrected or reconverted file keeps its old points.
-  Only the date metadata can be aligned afterwards (`sync-metadata`).
-  `cb_corpus --no-resume` ingests everything again, which is where the next
-  point applies.
+  Only the date metadata can be aligned afterwards (`sync-metadata`), or
+  named documents embedded again (`reembed`,
+  [below](#re-embedding-named-documents-reembed)). `cb_corpus --no-resume`
+  ingests everything again, which is where the next point applies.
 - **`ingest_document` is append-only.** The `vault` and `cb_corpus` sources
   write through `rag_engine.ingest.ingest_document`, which only upserts: when
   a document is ingested again and now cuts into fewer chunks, the points of
@@ -1363,6 +1366,75 @@ documents done before the error is kept. `2` a usage or configuration error.
 The validation procedure for the production collection (a scratch copy
 first, vectors byte-identical before and after, then production) is in
 [SYNC-METADATA.md](SYNC-METADATA.md).
+
+## Re-embedding named documents (reembed)
+
+```bash
+data-orchestrator reembed --corpus central-bank --collection central-bank-e5b-v1 --doc-ids @ids.txt          # dry run
+data-orchestrator reembed --corpus central-bank --collection central-bank-e5b-v1 --doc-ids @ids.txt --write
+```
+
+For documents whose file changed in place after they were ingested (a
+re-print), which no ingestion offers again ([what Qdrant does not follow
+yet](#what-qdrant-does-not-follow-yet)). `--doc-ids` is a comma list, or
+`@FILE` with one doc_id per line (blank lines and `#` comments ignored;
+duplicates kept once). At most `DATA_ORCHESTRATOR_REEMBED_MAX_DOCS` (default
+200) doc_ids per run. Single-vector collections only: a corpus with a hybrid
+collection (company) is refused before any connection; its documents are
+re-embedded with plan / embed / load, whose `load` already deletes a
+document's stale points.
+
+**What `--write` does, per document, in the list's order**, under the
+ingestion lock (`vault.lock_ingestion`: no other ingestion and no
+`sync-metadata --write` of the collection meanwhile):
+
+1. the normal ingestion writes it again (`ingest_document`), every point
+   stamped with this run's `ingestion_date`;
+2. its points of an earlier ingestion (same `doc_id` and `corpus`, another
+   `ingestion_date`) are deleted, by id: the old tail of a re-print that cuts
+   into fewer chunks, and the old chunks of one whose chunks start on other
+   pages (a point id is `point_id(doc_id, page, chunk_number)`, so those are
+   not overwritten);
+3. its `rag_ingestions` row is written again (the new `chunk_count`).
+
+No ledger row is ever deleted and a document is never without points, so
+`rag_ingestions ⊆ Qdrant` holds wherever a run stops, and a run stopped
+anywhere is finished by running the same list again. **The first failure
+stops the run**: the documents before it are done, the ones after it are not
+touched (`not-reached` in the CSV). A document recorded with chunks that gives
+none this time (no text layer) stops the run before anything of it is
+deleted: its old points and row stay (by its ledger `chunk_count` or by the
+points it has, a row recorded 0 or NULL can still have some).
+
+**Refused before any write** (exit 2, every bad doc_id named, nothing
+written): a doc_id the ledger does not record for this collection and
+corpus, or records under another corpus of the collection; no live
+`documents` row; a row the selection would not take (a type the engine
+cannot read, a refused `local_path`); a file missing on disk; points of its
+`doc_id` that carry another corpus or none (a point id has no corpus, so
+writing it again could overwrite another corpus's point); a collection that
+does not exist (never created); more doc_ids than the setting; the flags of
+the other commands.
+
+The **dry run** takes no lock, writes nothing but its CSV, and makes the same
+checks: per doc_id, the ledger `chunk_count` and the points it would replace.
+The CSV (`--csv`, default `<state dir>/reembed-<collection>-<UTC time>.csv`)
+has `doc_id, ledger_chunk_count, points_before, chunks_after, stale_deleted,
+status, note`; `status` is `would-reembed`, `refused`, `reembedded`, `empty`,
+`failed`, `stopped-empty`, `written-unchecked` (written, stopped before its
+old points were checked and deleted), `not-recorded` (written and old points
+deleted, the ledger write failed) or `not-reached`; run the same list again
+for any of the last four. A `--write` run writes its report
+to the vault's `runs` table as an ingestion does (command `reembed`), a
+stopped one too (`outcome` `failed`, the reason under `fatal`); an
+interrupted one (Ctrl-C) writes its CSV, not a report.
+
+**Exit codes**: `0` done (or a clean dry run); `1` stopped by a failure or a
+fatal error (an interrupted run, Ctrl-C, still writes its CSV); `2` refused.
+Before deleting a document's old points, the run checks that its points with
+this run's `ingestion_date` are as many as the chunks just written; if not, it
+stops and deletes nothing of it. Before a production run: a Qdrant snapshot of
+the collection, and `reconcile` afterwards to check it (every document `ok`).
 
 ## Auditing Qdrant against the ledger (reconcile)
 
