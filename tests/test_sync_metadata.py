@@ -1033,3 +1033,55 @@ def test_cli_create_indexes_on_a_hybrid_collection_named_under_central_bank(
                         calls.append((c, indexes, layout)) or [])
     assert cli.main(["sync-metadata", "--collection", "hybrid", "--create-indexes"]) == 0
     assert calls == [("hybrid", COMPANY_INDEXES, ROUTING["company"].layout)]
+
+
+# ---------------------------------------------------------------------------
+# --include-links on a hybrid (company) collection is refused (review
+# 2026-12-21 M3): it would set every point of a filing to the row's one
+# source_url and lose each section's own; only embedding again brings it back.
+# ---------------------------------------------------------------------------
+def test_is_hybrid_follows_the_collection_s_vectors():
+    store = make_store()                                   # COLLECTION: one unnamed vector
+    store.ensure_collection("hybrid", 4, layout=ROUTING["company"].layout)
+    assert sm.is_hybrid(store, "hybrid") is True
+    assert sm.is_hybrid(store, COLLECTION) is False
+    assert sm.is_hybrid(store, "absent") is False
+
+
+@pytest.mark.parametrize("extra", [[], ["--write"], ["--corpus", "company"],
+                                   ["--write", "--include-title"]])
+def test_include_links_on_a_hybrid_collection_is_refused_before_any_work(
+        cli_env, monkeypatch, capsys, extra):
+    import data_orchestrator.vault as vault_mod
+
+    store, _conn = cli_env
+    store.ensure_collection("hybrid", 4, layout=ROUTING["company"].layout)
+    monkeypatch.setattr(vault_mod, "connect", lambda: pytest.fail("connected to the vault"))
+    monkeypatch.setattr(store.client, "set_payload",
+                        lambda *a, **k: pytest.fail("wrote to Qdrant"))
+    assert cli.main(["sync-metadata", "--collection", "hybrid", "--include-links", *extra]) == 2
+    err = capsys.readouterr().err
+    assert "--include-links" in err and "'hybrid'" in err
+    assert "source_url" in err and "README" in err
+
+
+def test_include_links_on_a_single_vector_collection_still_runs(cli_env, capsys):
+    store, _conn = cli_env
+    seed(store, "gb-1")
+    assert cli.main(["sync-metadata", "--collection", COLLECTION, "--include-links"]) == 0
+
+
+def test_include_links_when_qdrant_cannot_say_whether_it_is_hybrid_is_fatal(
+        cli_env, monkeypatch, capsys):
+    import data_orchestrator.vault as vault_mod
+
+    store, _conn = cli_env
+
+    def broken(**_kw):
+        raise ConnectionError("qdrant down")
+
+    monkeypatch.setattr(store.client, "get_collection", broken)
+    monkeypatch.setattr(vault_mod, "connect", lambda: pytest.fail("connected to the vault"))
+    assert cli.main(["sync-metadata", "--collection", COLLECTION, "--include-links"]) == 1
+    err = capsys.readouterr().err
+    assert "error: fatal: ConnectionError: qdrant down" in err.splitlines()

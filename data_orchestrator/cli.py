@@ -614,7 +614,7 @@ def main(argv: list[str] | None = None) -> int:
                       help="also compare and write document_url, source_url, mime_type, and "
                            "remove the extra keys dropped by design "
                            "(DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS) from the points "
-                           "(off by default)")
+                           "(off by default; refused on a hybrid collection, exit 2)")
     sync.add_argument("--create-indexes", action="store_true",
                       help="only create the missing payload indexes of rag-engine "
                            "(date_start, date_end) and exit; needs a key allowed to write")
@@ -1064,6 +1064,24 @@ def _sync_metadata(args) -> int:
         print(f"Payload indexes created on '{collection}': "
               f"{', '.join(created) if created else 'none (all exist)'}")
         return 0
+
+    if args.include_links:
+        # One source_url per vault row: on a hybrid (company) collection it would
+        # replace every section's own source_url, which only embedding and loading
+        # again brings back. Refused before the vault is read, a dry run too.
+        try:
+            hybrid = sm.is_hybrid(store, collection)
+        except Exception as exc:  # noqa: BLE001 — a clean fatal line, never a traceback
+            print(f"error: fatal: {type(exc).__name__}: {exc}{_sync_advice(exc, collection)}",
+                  file=sys.stderr)
+            return 1
+        if hybrid:
+            print(f"error: --include-links is refused on '{collection}': a hybrid (company) "
+                  "collection gives each section its own source_url, and sync-metadata would "
+                  "set every point of a filing to the vault row's one value (README, "
+                  "\"--include-links on a company collection\"); run without it",
+                  file=sys.stderr)
+            return 2
 
     csv_path = Path(args.csv).expanduser() if args.csv else sm.default_csv_path(state_dir(), collection)
     keys = sm.owned_keys(args.include_title, args.include_links)
