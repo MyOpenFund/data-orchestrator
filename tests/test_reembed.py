@@ -6,7 +6,6 @@ import pytest
 from data_orchestrator import policy
 from data_orchestrator import reembed as re_
 from data_orchestrator.sources import vault as vault_source
-from data_orchestrator.vault import VaultLedger
 
 COLLECTION = "c-test"
 CORPUS = "central-bank"
@@ -59,30 +58,6 @@ def test_the_selection_can_be_narrowed_to_doc_ids():
     assert "d.doc_id = ANY(%(doc_ids)s)" in sql and params["doc_ids"] == ["a", "b"]
     sql, params = vault_source.build_selection_sql(CORPUS, COLLECTION)
     assert "doc_ids" not in sql and "doc_ids" not in params
-
-
-def test_the_ledger_forgets_a_document():
-    class Conn:
-        def cursor(self):
-            return self
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def execute(self, sql, params):
-            pass
-
-        def fetchall(self):
-            return [("a",), ("b",)]
-
-    ledger = VaultLedger(Conn(), collection=COLLECTION, corpus=CORPUS,
-                         embedding_model="m", embedding_version="v")
-    ledger.forget("a")
-    ledger.forget("zz")
-    assert "a" not in ledger and "b" in ledger and len(ledger) == 1
 
 
 def test_the_selection_can_take_recorded_rows_instead_of_the_anti_join():
@@ -585,3 +560,93 @@ def test_cli_usage_errors(cli_env, capsys, extra, flag):
 def test_doc_ids_is_still_a_sync_metadata_flag_elsewhere(capsys):
     assert cli.main(["vault", "--doc-ids", "a"]) == 2
     assert "only apply to" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Review fixes
+# ---------------------------------------------------------------------------
+def test_the_ocr_mode_reaches_the_engine(tmp_path, monkeypatch):
+    import data_orchestrator.core as core
+
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 2)
+    seed(store, [item(path, "s")])
+    ledger = Ledger({"s": len(points_of(store, "s"))})
+    targets = ready(Vault(ledger.recorded), store, ["s"], {"s": item(path, "s")})
+    seen = []
+    real = core.ingest_item
+
+    def spy(*a, **k):
+        seen.append(k["ocr"])
+        return real(*a, **k)
+
+    monkeypatch.setattr(core, "ingest_item", spy)
+    reembed(store, targets, ledger, ocr="never")
+    assert seen == ["never"]
+
+
+@pytest.mark.parametrize("recorded", [0, None])
+def test_an_empty_reprint_of_a_row_without_count_but_with_points_stops(tmp_path, recorded):
+    store = make_store()
+    path = write_pdf(tmp_path / "e.pdf", [PARA * 4])
+    seed(store, [item(path, "e")])
+    before = {p.id: p.payload for p in points_of(store, "e")}
+    assert before
+    write_pdf(path, [""])
+    ledger = Ledger({"e": recorded})
+    targets = ready(Vault(ledger.recorded), store, ["e"], {"e": item(path, "e")})
+    with pytest.raises(re_.EmptyReprintError):
+        reembed(store, targets, ledger)
+    assert {p.id: p.payload for p in points_of(store, "e")} == before and ledger.marks == []
+
+
+def test_an_empty_document_recorded_empty_without_points_is_recorded_again(tmp_path):
+    store = make_store()
+    path = write_pdf(tmp_path / "e.pdf", [""])
+    ledger = Ledger({"e": 0})
+    targets = ready(Vault(ledger.recorded), store, ["e"], {"e": item(path, "e")})
+    _stats, rows = reembed(store, targets, ledger)
+    assert rows["e"].status == "empty" and ledger.marks == [("e", 0)]
+
+
+def test_the_stale_delete_refuses_when_the_new_points_are_not_all_there(tmp_path):
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 3)
+    seed(store, [item(path, "s")])
+    before = {p.id for p in points_of(store, "s")}
+    # The engine stored another string than the one asked for (or a point is missing):
+    # nothing carries keep_date, so a plain delete would empty the document.
+    with pytest.raises(re_.StaleCheckError, match="0 point"):
+        re_.delete_stale_points(store, COLLECTION, "s", CORPUS, NEW, expected=len(before))
+    assert {p.id for p in points_of(store, "s")} == before
+
+
+def test_a_fatal_ledger_error_after_the_delete_says_not_recorded(tmp_path):
+    from data_orchestrator.core import FatalRunError
+
+    class Lost(FatalRunError):
+        pass
+
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 3)
+    seed(store, [item(path, "s")])
+    ledger = Ledger({"s": len(points_of(store, "s"))})
+
+    def lost(*a, **k):
+        raise Lost("vault session lost")
+
+    ledger.mark = lost
+    targets = ready(Vault(ledger.recorded), store, ["s"], {"s": item(path, "s")})
+    with pytest.raises(Lost) as info:
+        reembed(store, targets, ledger)
+    row = info.value.reembed_rows["s"]
+    assert row.status == "not-recorded" and "vault session lost" in row.note
+
+
+def test_cli_an_interrupted_run_still_writes_its_csv(cli_env, tmp_path, monkeypatch):
+    seeded(cli_env, tmp_path, ["a", "b"])
+    cli_env.ledger.mark = lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        run_cli("--doc-ids", "a,b", "--write")
+    (path,) = (tmp_path / "state").glob(f"reembed-{COLLECTION}-*.csv")
+    assert "a," in path.read_text(encoding="utf-8")

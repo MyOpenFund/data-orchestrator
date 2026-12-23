@@ -1403,7 +1403,8 @@ anywhere is finished by running the same list again. **The first failure
 stops the run**: the documents before it are done, the ones after it are not
 touched (`not-reached` in the CSV). A document recorded with chunks that gives
 none this time (no text layer) stops the run before anything of it is
-deleted: its old points and row stay.
+deleted: its old points and row stay (by its ledger `chunk_count` or by the
+points it has, a row recorded 0 or NULL can still have some).
 
 **Refused before any write** (exit 2, every bad doc_id named, nothing
 written): a doc_id the ledger does not record for this collection and
@@ -1420,13 +1421,16 @@ checks: per doc_id, the ledger `chunk_count` and the points it would replace.
 The CSV (`--csv`, default `<state dir>/reembed-<collection>-<UTC time>.csv`)
 has `doc_id, ledger_chunk_count, points_before, chunks_after, stale_deleted,
 status, note`; `status` is `would-reembed`, `refused`, `reembedded`, `empty`,
-`failed`, `stopped-empty` or `not-reached`. A `--write` run writes its report
+`failed`, `stopped-empty`, `not-recorded` (written and old points deleted,
+the ledger write failed: run the list again) or `not-reached`. A `--write` run writes its report
 to the vault's `runs` table as an ingestion does (command `reembed`), a
 stopped one too (`outcome` `failed`, the reason under `fatal`).
 
-**Exit codes**: `0` done (or a clean dry run); `3` degraded by the ingestion
-rule ([run reports](#run-reports-and-exit-codes)); `1` stopped by a failure
-or a fatal error; `2` refused. Before a production run: a Qdrant snapshot of
+**Exit codes**: `0` done (or a clean dry run); `1` stopped by a failure or a
+fatal error (an interrupted run, Ctrl-C, still writes its CSV); `2` refused.
+Before deleting a document's old points, the run checks that its points with
+this run's `ingestion_date` are as many as the chunks just written; if not, it
+stops and deletes nothing of it. Before a production run: a Qdrant snapshot of
 the collection, and `reconcile` afterwards to check it (every document `ok`).
 
 ## Auditing Qdrant against the ledger (reconcile)

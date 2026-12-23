@@ -84,6 +84,12 @@ class ReembedStopped(FatalRunError):
     it re-embedded, the ones after it untouched."""
 
 
+class StaleCheckError(FatalRunError):
+    """Before deleting a document's old points: its points with the run's
+    ``ingestion_date`` are not as many as the chunks just written (the engine
+    stored another date string, or a point is missing). Nothing is deleted."""
+
+
 class EmptyReprintError(FatalRunError):
     """A document recorded with chunks gave none this time (no text): the run
     stops before anything of it is deleted; its old points and row stay."""
@@ -173,23 +179,34 @@ def plan_targets(conn, store, *, corpus: str, collection: str, doc_ids: Sequence
 # Writing
 # ---------------------------------------------------------------------------
 def delete_stale_points(store, collection: str, doc_id: str, corpus: str,
-                        keep_date: str) -> int:
+                        keep_date: str, *, expected: int) -> int:
     """Delete the points of ``doc_id`` and ``corpus`` whose ``ingestion_date`` is not
     ``keep_date`` (an earlier ingestion's); returns how many. Read by a filter on
-    both keys, deleted by id."""
+    both keys, deleted by id. Raises :class:`StaleCheckError`, deleting nothing,
+    when the points carrying ``keep_date`` are not ``expected`` (the chunks the
+    ingestion just wrote)."""
     selector = models.Filter(must=[
         models.FieldCondition(key="doc_id", match=models.MatchValue(value=doc_id)),
         models.FieldCondition(key="corpus", match=models.MatchValue(value=corpus)),
     ])
     stale = []
+    kept = 0
     offset = None
     while True:
         points, offset = store.client.scroll(
             collection_name=collection, scroll_filter=selector, limit=PAGE_SIZE,
             offset=offset, with_payload=["ingestion_date"], with_vectors=False)
-        stale += [p.id for p in points if (p.payload or {}).get("ingestion_date") != keep_date]
+        for p in points:
+            if (p.payload or {}).get("ingestion_date") == keep_date:
+                kept += 1
+            else:
+                stale.append(p.id)
         if offset is None:
             break
+    if kept != expected:
+        raise StaleCheckError(
+            f"document {doc_id!r}: {kept} point(s) carry this run's ingestion_date "
+            f"{keep_date!r}, {expected} chunk(s) were written: no old point deleted")
     if stale:
         store.client.delete(collection_name=collection,
                             points_selector=models.PointIdsList(points=stale), wait=True)
@@ -233,15 +250,23 @@ class ReembedLedger:
     def mark(self, doc_id: str, chunks: int, payload=None) -> None:
         row = self._rows[doc_id]
         row.chunks_after = chunks
-        if chunks == 0 and (row.ledger_chunk_count or 0) > 0:
+        # No chunk this time, while the document had some (by its ledger row or
+        # by its points, a row recorded 0 or NULL can still have points):
+        # deleting the "stale" points would remove it. Stop instead.
+        if chunks == 0 and (row.points_before > 0 or row.ledger_chunk_count != 0):
             row.status = "stopped-empty"
             raise EmptyReprintError(
                 f"document {doc_id!r} gave no chunk this time (it had "
-                f"{row.ledger_chunk_count}): the run stops, its old points and ledger row "
-                "are kept")
+                f"{row.ledger_chunk_count} recorded, {row.points_before} point(s)): the run "
+                "stops, its old points and ledger row are kept")
         row.stale_deleted = self._delete(self._store, self._collection, doc_id, self._corpus,
-                                         self._date)
-        self._inner.mark(doc_id, chunks, payload=payload)
+                                         self._date, expected=chunks)
+        try:
+            self._inner.mark(doc_id, chunks, payload=payload)
+        except FatalRunError as exc:
+            row.status = "not-recorded"
+            row.note = f"written, old points deleted, ledger row not written: {exc}"
+            raise
 
 
 CSV_COLUMNS = ("doc_id", "ledger_chunk_count", "points_before", "chunks_after",
@@ -288,7 +313,8 @@ def progress_stop(rows: dict, on_progress=None):
 
 def run_reembed(targets: Sequence[Target], *, inner_ledger, store, collection: str, corpus: str,
                 ingestion_date: str, settings=None, embedder=None, guard=None, check_store=None,
-                on_target=None, on_progress=None, delete=delete_stale_points):
+                on_target=None, on_progress=None, delete=delete_stale_points,
+                ocr: str = "auto"):
     """Re-embed ``targets`` (all accepted by :func:`plan_targets`) through
     ``core.run_ingest``; returns ``(stats, rows)``, ``rows`` a ``{doc_id: Row}``.
     ``inner_ledger`` is the real ledger (``vault.VaultLedger``). An exception
@@ -305,10 +331,11 @@ def run_reembed(targets: Sequence[Target], *, inner_ledger, store, collection: s
     try:
         stats = run_ingest(
             [t.item for t in targets], collection=collection, ledger=ledger, store=store,
+            ocr=ocr,
             embedder=embedder, settings=settings, guard=guard, check_store=check_store,
             on_target=on_target, on_progress=progress_stop(rows, on_progress),
             ingestion_date=ingestion_date)
-    except Exception as exc:
+    except BaseException as exc:  # a KeyboardInterrupt too: the caller writes the CSV
         exc.reembed_rows = rows
         raise
     return stats, rows

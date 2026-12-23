@@ -47,9 +47,9 @@ DEFAULT_REPORT_DOC_IDS = 20
 
 REEMBED_MAX_DOCS_ENV = "DATA_ORCHESTRATOR_REEMBED_MAX_DOCS"
 # Default (configurable through REEMBED_MAX_DOCS_ENV): the most doc_ids one
-# ``reembed`` run accepts. Each one has its points and ledger row deleted
-# before it is embedded again: a bound against a wrong list (a whole corpus
-# pasted instead of a slice).
+# ``reembed`` run accepts. Each one is written again and its older points
+# deleted: a bound against a wrong list (a whole corpus pasted instead of a
+# slice).
 DEFAULT_REEMBED_MAX_DOCS = 200
 
 

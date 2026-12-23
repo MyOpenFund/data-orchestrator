@@ -1238,8 +1238,8 @@ def _reembed(args, sync_flags: list[str]) -> int:
     do and writes nothing but its CSV. With ``--write``, under the ingestion
     lock, each document is written again with this run's ``ingestion_date``,
     its points of an earlier ingestion are deleted, then it is recorded; the
-    first failure stops the run. Exit 0 when done (or a clean dry run), 3
-    degraded, 1 stopped or fatal, 2 refused before any write."""
+    first failure stops the run. Exit 0 when done (or a clean dry run), 1
+    stopped or fatal, 2 refused before any write."""
     from . import reembed as rb
     from . import vault as vault_mod
     from .routing import EMBEDDING_VERSION, ROUTING, embedding_model_name
@@ -1348,7 +1348,7 @@ def _reembed(args, sync_flags: list[str]) -> int:
         _print_ocr_state(settings, args.ocr)
         stats, rows = rb.run_reembed(
             targets, inner_ledger=inner, store=store, collection=collection,
-            corpus=args.corpus, ingestion_date=started_at, settings=settings,
+            corpus=args.corpus, ingestion_date=started_at, settings=settings, ocr=args.ocr,
             guard=_lock_guard(vault_mod, conn, collection, "reembed"),
             on_progress=_make_progress(args.progress_every))
         rb.write_csv(csv_path, list(rows.values()))
@@ -1381,6 +1381,15 @@ def _reembed(args, sync_flags: list[str]) -> int:
         if rows:
             print(f"  CSV: {csv_path}", file=sys.stderr)
         return 1
+    except BaseException as exc:  # interrupted (Ctrl-C): keep the record of what was done
+        rows = getattr(exc, "reembed_rows", rows)
+        if rows:
+            try:
+                rb.write_csv(csv_path, list(rows.values()))
+                print(f"interrupted: CSV of what was done: {csv_path}", file=sys.stderr)
+            except OSError:
+                pass
+        raise
     finally:
         if conn is not None:
             conn.close()
