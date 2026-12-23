@@ -22,8 +22,8 @@ keywords = ["rag", "ingestion", "qdrant", "embeddings", "central-bank"]
 # profile and the "v3+..." labels; not used here, v1 and v2 unchanged), PR #25
 # (a base64 image nested in another one no longer costs a page), PR #24
 # (fractions and superscripts kept in the stored text and context; ids, cut
-# and vectors unchanged), PR #22 (the review fixes of #21: payload indexes on
-# the qdrant-client floor), on top of PR #21 (a hybrid collection on disk by
+# and vectors unchanged but for two v2 exceptions, see MIGRATION.md), PR #22
+# (the review fixes of #21: payload indexes on the qdrant-client floor), on top of PR #21 (a hybrid collection on disk by
 # default, its payload indexes placed by the layout; pinned before as its
 # branch head afbda38), on top of PR #20 (the coverage gate no longer
 # refuses a filing that
