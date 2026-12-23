@@ -1131,8 +1131,9 @@ its own source document (the sidecar's `sources[].url`: an exhibit's own
 while the vault row holds one `source_url` per filing (its index page).
 `sync-metadata` writes one value per document, so `--include-links` would
 set every point of a filing to the row's `source_url` and lose the
-per-section ones. This is a deliberate limit, not handled per point: do not
-run `--include-links` on a company v2 collection; restoring the per-section
+per-section ones. This is a deliberate limit, not handled per point:
+`--include-links` on a hybrid collection (named vectors, the company layout)
+is refused with exit 2 before the vault is read, a dry run too; restoring the per-section
 URLs means embedding and loading the filings again (`plan` with a fresh
 `--collection`, or after deleting their `rag_ingestions` rows). The dates,
 and `--include-title`, are unaffected.

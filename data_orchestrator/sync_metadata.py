@@ -275,6 +275,20 @@ def collection_indexes(store, collection: str, layout) -> tuple[tuple[str, str],
     return None
 
 
+def is_hybrid(store, collection: str) -> bool:
+    """Whether ``collection`` exists with named vectors (the hybrid layout of the
+    company filings, whose sections carry their own ``source_url``). Reads only;
+    a collection not created yet is not hybrid."""
+    try:
+        if not store.client.collection_exists(collection_name=collection):
+            return False
+        vectors = store.client.get_collection(collection_name=collection).config.params.vectors
+    except Exception as exc:
+        _qdrant_error(exc, collection)
+        raise
+    return isinstance(vectors, Mapping) and bool(vectors)
+
+
 def index_layout():
     """The layout that says where the payload indexes of a hybrid collection
     go: the company route's, the one hybrid collection there is, with this

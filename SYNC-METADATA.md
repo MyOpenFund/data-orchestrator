@@ -548,8 +548,9 @@ rm -f ~/data-orchestrator-readonly.env
 > `company-e5b-v2` carry the `source_url` of their own section (an exhibit's
 > own document, the primary document for an Item), not the row's one. This
 > command writes one value per document: `--include-links` there would reset
-> every exhibit's `source_url` to the filing's. Leave it off for that
-> collection (README, "Qdrant payload").
+> every exhibit's `source_url` to the filing's, so it is refused there (exit 2,
+> before the vault is read, a dry run too: any collection with named vectors).
+> Run without it on that collection (README, "Qdrant payload").
 
 Points ingested before the vault source sent `document_url`, `source_url`
 and `mime_type` have none of them, and may carry keys of `extra` that are now
