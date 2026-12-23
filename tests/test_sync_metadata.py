@@ -1069,3 +1069,19 @@ def test_include_links_on_a_single_vector_collection_still_runs(cli_env, capsys)
     store, _conn = cli_env
     seed(store, "gb-1")
     assert cli.main(["sync-metadata", "--collection", COLLECTION, "--include-links"]) == 0
+
+
+def test_include_links_when_qdrant_cannot_say_whether_it_is_hybrid_is_fatal(
+        cli_env, monkeypatch, capsys):
+    import data_orchestrator.vault as vault_mod
+
+    store, _conn = cli_env
+
+    def broken(**_kw):
+        raise ConnectionError("qdrant down")
+
+    monkeypatch.setattr(store.client, "get_collection", broken)
+    monkeypatch.setattr(vault_mod, "connect", lambda: pytest.fail("connected to the vault"))
+    assert cli.main(["sync-metadata", "--collection", COLLECTION, "--include-links"]) == 1
+    err = capsys.readouterr().err
+    assert "error: fatal: ConnectionError: qdrant down" in err.splitlines()

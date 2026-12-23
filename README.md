@@ -1133,7 +1133,10 @@ while the vault row holds one `source_url` per filing (its index page).
 set every point of a filing to the row's `source_url` and lose the
 per-section ones. This is a deliberate limit, not handled per point:
 `--include-links` on a hybrid collection (named vectors, the company layout)
-is refused with exit 2 before the vault is read, a dry run too; restoring the per-section
+is refused with exit 2 before the vault is read, a dry run too. So on such a
+collection `document_url` and `mime_type` are not aligned and the dropped
+`extra` keys (`html_path`, `alt_urls`, …) are not removed by `sync-metadata`
+either: only loading the filings again does that. Restoring the per-section
 URLs means embedding and loading the filings again (`plan` with a fresh
 `--collection`, or after deleting their `rag_ingestions` rows). The dates,
 and `--include-title`, are unaffected.
@@ -1274,7 +1277,7 @@ help: on a dead link the server never receives the statement.
 | `--page-size N` | points per Qdrant scroll request (default 256) |
 | `--doc-batch N` | documents per Qdrant read, one `doc_id` match-any filter (default 100) |
 | `--include-title` | also compare and write `title` (off by default, see above) |
-| `--include-links` | also compare and write `document_url`, `source_url`, `mime_type`, and remove the keys of `extra` dropped by design (off by default, see above) |
+| `--include-links` | also compare and write `document_url`, `source_url`, `mime_type`, and remove the keys of `extra` dropped by design (off by default, see above; refused on a hybrid collection, exit 2) |
 | `--create-indexes` | only create the missing payload indexes, print them, exit; alone (with `--corpus`/`--collection`) |
 | `--progress-every N` | a progress line every N documents (default 25) |
 

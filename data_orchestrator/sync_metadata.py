@@ -263,30 +263,35 @@ def collection_indexes(store, collection: str, layout) -> tuple[tuple[str, str],
     """
     from .core import payload_indexes
 
-    try:
-        if not store.client.collection_exists(collection_name=collection):
-            return None if layout is None else payload_indexes(layout)
-        vectors = store.client.get_collection(collection_name=collection).config.params.vectors
-    except Exception as exc:
-        _qdrant_error(exc, collection)
-        raise
+    vectors = _vectors(store, collection)
+    if vectors is _ABSENT:
+        return None if layout is None else payload_indexes(layout)
     if isinstance(vectors, Mapping) and vectors:
         return COMPANY_INDEXES
     return None
+
+
+_ABSENT = object()
+
+
+def _vectors(store, collection: str):
+    """The vectors config of ``collection``, ``_ABSENT`` when it does not exist.
+    Reads only; a Qdrant error goes through ``_qdrant_error``."""
+    try:
+        if not store.client.collection_exists(collection_name=collection):
+            return _ABSENT
+        return store.client.get_collection(collection_name=collection).config.params.vectors
+    except Exception as exc:
+        _qdrant_error(exc, collection)
+        raise
 
 
 def is_hybrid(store, collection: str) -> bool:
     """Whether ``collection`` exists with named vectors (the hybrid layout of the
     company filings, whose sections carry their own ``source_url``). Reads only;
     a collection not created yet is not hybrid."""
-    try:
-        if not store.client.collection_exists(collection_name=collection):
-            return False
-        vectors = store.client.get_collection(collection_name=collection).config.params.vectors
-    except Exception as exc:
-        _qdrant_error(exc, collection)
-        raise
-    return isinstance(vectors, Mapping) and bool(vectors)
+    vectors = _vectors(store, collection)
+    return vectors is not _ABSENT and isinstance(vectors, Mapping) and bool(vectors)
 
 
 def index_layout():
@@ -422,6 +427,10 @@ def run_sync(
     ``create_indexes`` is False; the rag-engine README states that creating
     them before the points have their interval is safe. Without ``write``
     nothing is written anywhere but ``csv_path``.
+
+    ``include_links`` must not be passed for a hybrid collection
+    (:func:`is_hybrid`): it would set every section's ``source_url`` to the
+    row's. The CLI refuses it there; a new caller has to check too.
 
     ``schema`` is the collection's :func:`payload_schema` when the caller has
     already read it (it is then not read again).

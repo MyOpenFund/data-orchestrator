@@ -1758,8 +1758,8 @@ def test_the_include_links_help_names_what_it_compares_and_removes(monkeypatch, 
     help_text = " ".join(capsys.readouterr().out.split())
     assert ("--include-links also compare and write document_url, source_url, mime_type, "
             "and remove the extra keys dropped by design "
-            "(DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS) from the points (off by default)"
-            ) in help_text
+            "(DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS) from the points (off by default; "
+            "refused on a hybrid collection, exit 2)") in help_text
 
 
 def test_company_as_the_value_of_corpus_is_no_removed_source(monkeypatch, capsys):

@@ -550,7 +550,9 @@ rm -f ~/data-orchestrator-readonly.env
 > command writes one value per document: `--include-links` there would reset
 > every exhibit's `source_url` to the filing's, so it is refused there (exit 2,
 > before the vault is read, a dry run too: any collection with named vectors).
-> Run without it on that collection (README, "Qdrant payload").
+> Run without it on that collection (README, "Qdrant payload"). There,
+> `document_url`, `mime_type` and the dropped `extra` keys are not aligned by
+> `sync-metadata` either: only loading the filings again does that.
 
 Points ingested before the vault source sent `document_url`, `source_url`
 and `mime_type` have none of them, and may carry keys of `extra` that are now
