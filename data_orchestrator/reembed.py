@@ -253,17 +253,20 @@ class ReembedLedger:
         # No chunk this time, while the document had some (by its ledger row or
         # by its points, a row recorded 0 or NULL can still have points):
         # deleting the "stale" points would remove it. Stop instead.
-        if chunks == 0 and (row.points_before > 0 or row.ledger_chunk_count != 0):
+        if chunks == 0 and (row.points_before > 0 or (row.ledger_chunk_count or 0) > 0):
             row.status = "stopped-empty"
             raise EmptyReprintError(
                 f"document {doc_id!r} gave no chunk this time (it had "
                 f"{row.ledger_chunk_count} recorded, {row.points_before} point(s)): the run "
                 "stops, its old points and ledger row are kept")
+        # Written, not checked yet: what the row says if the check or an
+        # interrupt stops the run here (progress_stop overwrites it on success).
+        row.status = "written-unchecked"
         row.stale_deleted = self._delete(self._store, self._collection, doc_id, self._corpus,
                                          self._date, expected=chunks)
         try:
             self._inner.mark(doc_id, chunks, payload=payload)
-        except FatalRunError as exc:
+        except Exception as exc:
             row.status = "not-recorded"
             row.note = f"written, old points deleted, ledger row not written: {exc}"
             raise
@@ -299,9 +302,10 @@ def progress_stop(rows: dict, on_progress=None):
         if status in ("ingested", "empty"):
             row.status = "reembedded" if status == "ingested" else "empty"
         else:
-            row.status = "failed"
             detail = stats.errors[-1][1] if status == "error" and stats.errors else status
-            row.note = detail
+            if row.status != "not-recorded":  # keep what mark said
+                row.status = "failed"
+                row.note = detail
             if on_progress is not None:
                 on_progress(stats, item, status)
             raise ReembedStopped(f"document {item.doc_id!r}: {detail}; the run stops here "

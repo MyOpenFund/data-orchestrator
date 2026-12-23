@@ -1421,10 +1421,13 @@ checks: per doc_id, the ledger `chunk_count` and the points it would replace.
 The CSV (`--csv`, default `<state dir>/reembed-<collection>-<UTC time>.csv`)
 has `doc_id, ledger_chunk_count, points_before, chunks_after, stale_deleted,
 status, note`; `status` is `would-reembed`, `refused`, `reembedded`, `empty`,
-`failed`, `stopped-empty`, `not-recorded` (written and old points deleted,
-the ledger write failed: run the list again) or `not-reached`. A `--write` run writes its report
+`failed`, `stopped-empty`, `written-unchecked` (written, stopped before its
+old points were checked and deleted), `not-recorded` (written and old points
+deleted, the ledger write failed) or `not-reached`; run the same list again
+for any of the last four. A `--write` run writes its report
 to the vault's `runs` table as an ingestion does (command `reembed`), a
-stopped one too (`outcome` `failed`, the reason under `fatal`).
+stopped one too (`outcome` `failed`, the reason under `fatal`); an
+interrupted one (Ctrl-C) writes its CSV, not a report.
 
 **Exit codes**: `0` done (or a clean dry run); `1` stopped by a failure or a
 fatal error (an interrupted run, Ctrl-C, still writes its CSV); `2` refused.

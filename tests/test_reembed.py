@@ -344,7 +344,7 @@ def test_the_first_failure_stops_the_run_and_the_rest_is_untouched(tmp_path):
     with pytest.raises(re_.ReembedStopped, match="'b'") as info:
         reembed(store, targets, ledger)
     rows = info.value.reembed_rows
-    assert [rows[d].status for d in "abc"] == ["reembedded", "failed", "not-reached"]
+    assert [rows[d].status for d in "abc"] == ["reembedded", "not-recorded", "not-reached"]
     assert info.value.ingest_stats.docs_ingested == 1
     assert {p.id: p.payload for p in points_of(store, "c")} == before_c
 
@@ -519,7 +519,7 @@ def test_cli_a_stopped_run_writes_a_failed_report_and_exits_1(cli_env, tmp_path,
     assert "error: fatal: ReembedStopped" in capsys.readouterr().err
     (path,) = (tmp_path / "state").glob(f"reembed-{COLLECTION}-*.csv")
     text = path.read_text(encoding="utf-8")
-    assert "failed" in text and "not-reached" in text
+    assert "not-recorded" in text and "not-reached" in text
 
 
 def test_cli_the_cap_refuses_a_long_list(cli_env, monkeypatch, capsys):
@@ -650,3 +650,39 @@ def test_cli_an_interrupted_run_still_writes_its_csv(cli_env, tmp_path, monkeypa
         run_cli("--doc-ids", "a,b", "--write")
     (path,) = (tmp_path / "state").glob(f"reembed-{COLLECTION}-*.csv")
     assert "a," in path.read_text(encoding="utf-8")
+
+
+def test_a_written_document_stopped_by_the_check_does_not_read_not_reached(tmp_path, monkeypatch):
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 3)
+    seed(store, [item(path, "s")])
+    ledger = Ledger({"s": len(points_of(store, "s"))})
+    targets = ready(Vault(ledger.recorded), store, ["s"], {"s": item(path, "s")})
+
+    def check_fails(*a, **k):
+        raise re_.StaleCheckError("count differs")
+
+    with pytest.raises(re_.StaleCheckError) as info:
+        reembed(store, targets, ledger, delete=check_fails)
+    assert info.value.reembed_rows["s"].status == "written-unchecked"
+
+
+def test_a_plain_ledger_error_after_the_delete_says_not_recorded(tmp_path):
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 3)
+    seed(store, [item(path, "s")])
+    ledger = Ledger({"s": len(points_of(store, "s"))}, fail_on={"s"})
+    targets = ready(Vault(ledger.recorded), store, ["s"], {"s": item(path, "s")})
+    with pytest.raises(re_.ReembedStopped) as info:
+        reembed(store, targets, ledger)
+    row = info.value.reembed_rows["s"]
+    assert row.status == "not-recorded" and "ledger write failed" in row.note
+
+
+def test_an_empty_reprint_of_a_null_row_without_points_is_recorded_empty(tmp_path):
+    store = make_store()
+    path = write_pdf(tmp_path / "e.pdf", [""])
+    ledger = Ledger({"e": None})
+    targets = ready(Vault(ledger.recorded), store, ["e"], {"e": item(path, "e")})
+    _stats, rows = reembed(store, targets, ledger)
+    assert rows["e"].status == "empty" and ledger.marks == [("e", 0)]
