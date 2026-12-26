@@ -22,10 +22,9 @@ The file must be the version the vault knows. Every point is stamped with the
 vault row's ``sha256``, and ``reconcile`` compares that stamp with the vault:
 embedding a copy older (or newer) than the vault's version would put the
 vault's hash on other text, and hide the drift from ``reconcile``. So the file
-is hashed when the run is planned, and again right before it is written; a
-file whose hash is not the vault's is refused (planning) or stops the run
-(writing), and once more after it is written, before any old point is
-deleted. The hash compared is the row's ``local_sha256`` extra when it has
+is hashed three times: when the run is planned (a file whose hash is not the
+vault's is refused), right before it is written, and right after, before any
+old point of it is deleted (a file that changed stops the run). The hash compared is the row's ``local_sha256`` extra when it has
 one (the hash of the file at ``local_path``, for a converted file), else its
 ``sha256`` (the bytes the authority served, which is the file read when it is
 stored as fetched). A row with neither is not compared: no hash is stamped.
@@ -306,8 +305,8 @@ class ReembedLedger:
     Qdrant`` holds at every point."""
 
     def __init__(self, inner, store, *, collection: str, corpus: str, ingestion_date: str,
-                 rows: dict, delete=delete_stale_points, items: dict | None = None):
-        self._items = items or {}
+                 rows: dict, items: dict, delete=delete_stale_points):
+        self._items = items
         self._inner = inner
         self._store = store
         self._collection = collection
@@ -325,6 +324,22 @@ class ReembedLedger:
     def mark(self, doc_id: str, chunks: int, payload=None) -> None:
         row = self._rows[doc_id]
         row.chunks_after = chunks
+        # The file the engine just read must still be the one checked before
+        # the write: else the points may hold other text under the vault's hash.
+        # Checked first, so a file swapped for one without text reads as a change.
+        found, why = _file_check(self._items[doc_id], row.file_sha256)
+        if why:
+            row.file_sha256 = found
+            if chunks == 0:
+                row.status = "stopped-file-changed"
+                row.note = f"nothing written: {why}"
+            else:
+                row.status = "written-unchecked"
+                row.note = (f"written, no old point deleted, not recorded (until a rerun the "
+                            f"collection may serve the changed text under the vault's hash): "
+                            f"{why}")
+            raise FileChangedError(f"document {doc_id!r}: {why}; the run stops here (no old "
+                                   "point deleted, not recorded)")
         # No chunk this time, while the document had some (by its ledger row or
         # by its points, a row recorded 0 or NULL can still have points):
         # deleting the "stale" points would remove it. Stop instead.
@@ -337,16 +352,6 @@ class ReembedLedger:
         # Written, not checked yet: what the row says if the check or an
         # interrupt stops the run here (progress_stop overwrites it on success).
         row.status = "written-unchecked"
-        # The file the engine just read must still be the one checked before
-        # the write: else the points may hold other text under the vault's hash.
-        # Stop before any old point is deleted; a rerun writes it again.
-        item = self._items.get(doc_id)
-        found, why = _file_check(item, row.file_sha256) if item is not None else (None, "")
-        if why:
-            row.file_sha256 = found
-            row.note = f"written, old points kept, not recorded: {why}"
-            raise FileChangedError(f"document {doc_id!r}: {why}; the run stops here (its "
-                                   "old points are kept, it is not recorded)")
         row.stale_deleted = self._delete(self._store, self._collection, doc_id, self._corpus,
                                          self._date, expected=chunks)
         try:
@@ -446,8 +451,8 @@ def run_reembed(targets: Sequence[Target], *, inner_ledger, store, collection: s
     rows = {t.doc_id: Row(t.doc_id, t.chunk_count, t.points_before,
                           file_sha256=t.file_sha256) for t in targets}
     ledger = ReembedLedger(inner_ledger, store, collection=collection, corpus=corpus,
-                           ingestion_date=ingestion_date, rows=rows, delete=delete,
-                           items={t.doc_id: t.item for t in targets})
+                           ingestion_date=ingestion_date, rows=rows,
+                           items={t.doc_id: t.item for t in targets}, delete=delete)
     try:
         stats = run_ingest(
             checked_items(targets, rows), collection=collection, ledger=ledger, store=store,

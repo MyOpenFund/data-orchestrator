@@ -833,7 +833,7 @@ def test_a_file_changed_while_it_is_written_keeps_its_old_points_and_is_not_reco
         reembed(store, targets, ledger)
     row = info.value.reembed_rows["s"]
     assert row.status == "written-unchecked" and row.file_sha256 == sha(path)
-    assert "old points kept" in row.note and ledger.marks == []
+    assert "no old point deleted" in row.note and ledger.marks == []
     # Same ids are overwritten by the upsert; no point of the document is deleted.
     assert set(old) <= {p.id for p in points_of(store, "s")}
 
@@ -844,9 +844,11 @@ def test_the_guard_cannot_slip_a_new_file_past_the_check(tmp_path):
     seed(store, [item(path, "s")])
     ledger = Ledger({"s": len(points_of(store, "s"))})
     targets = ready(Vault(ledger.recorded), store, ["s"], {"s": item(path, "s")})
-    with pytest.raises(re_.FileChangedError):
+    old = {p.id for p in points_of(store, "s")}
+    with pytest.raises(re_.FileChangedError) as info:
         reembed(store, targets, ledger, guard=lambda: write_md(path, 1))
-    assert ledger.marks == []
+    assert info.value.reembed_rows["s"].status == "written-unchecked"
+    assert ledger.marks == [] and old <= {p.id for p in points_of(store, "s")}
 
 
 def test_a_row_without_hash_whose_file_changes_after_planning_stops(tmp_path):
@@ -972,3 +974,72 @@ def test_cli_a_file_changed_after_planning_exits_1_with_its_csv_and_report(
     (path,) = (tmp_path / "state").glob(f"reembed-{COLLECTION}-*.csv")
     statuses = [line.split(",")[5] for line in path.read_text(encoding="utf-8").splitlines()[1:]]
     assert statuses == ["reembedded", "stopped-file-changed", "not-reached"]
+
+
+def test_a_file_swapped_for_one_without_text_during_the_write_reads_as_a_change(
+        tmp_path, monkeypatch):
+    import data_orchestrator.core as core
+
+    store = make_store()
+    path = write_pdf(tmp_path / "e.pdf", [PARA * 4])
+    seed(store, [item(path, "e")])
+    before = {p.id: p.payload for p in points_of(store, "e")}
+    ledger = Ledger({"e": len(before)})
+    targets = ready(Vault(ledger.recorded), store, ["e"], {"e": item(path, "e")})
+    real = core.ingest_item
+
+    def swap_then_read(*a, **k):
+        write_pdf(path, [""])
+        return real(*a, **k)
+
+    monkeypatch.setattr(core, "ingest_item", swap_then_read)
+    with pytest.raises(re_.FileChangedError) as info:
+        reembed(store, targets, ledger)
+    row = info.value.reembed_rows["e"]
+    assert row.status == "stopped-file-changed" and row.file_sha256 == sha(path)
+    assert {p.id: p.payload for p in points_of(store, "e")} == before and ledger.marks == []
+
+
+def test_a_rerun_after_a_change_during_the_write_repairs_the_document(tmp_path, monkeypatch):
+    """The file grew during the write (more chunks); once it is back to the vault's
+    version, the same list again leaves only the vault's version, recorded."""
+    import data_orchestrator.core as core
+
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 1)
+    seed(store, [item(path, "s")])
+    vault_text = path.read_bytes()
+    ledger = Ledger({"s": len(points_of(store, "s"))})
+    targets = ready(Vault(ledger.recorded), store, ["s"], {"s": item(path, "s")})
+    real = core.ingest_item
+
+    def grow_then_read(*a, **k):
+        write_md(path, 6)
+        return real(*a, **k)
+
+    monkeypatch.setattr(core, "ingest_item", grow_then_read)
+    with pytest.raises(re_.FileChangedError):
+        reembed(store, targets, ledger)
+    monkeypatch.setattr(core, "ingest_item", real)
+    path.write_bytes(vault_text)
+    targets = ready(Vault(ledger.recorded), store, ["s"], {"s": item(path, "s")})
+    rerun = "2026-12-24T09:00:00+00:00"  # every CLI run has its own date
+    _stats, rows = re_.run_reembed(targets, inner_ledger=ledger, store=store,
+                                   collection=COLLECTION, corpus=CORPUS, ingestion_date=rerun,
+                                   embedder=FakeEmbedder())
+    pts = points_of(store, "s")
+    assert rows["s"].status == "reembedded" and ledger.marks == [("s", len(pts))]
+    assert {p.payload["ingestion_date"] for p in pts} == {rerun}
+
+
+@pytest.mark.parametrize("value,refused", [("  ", False), ("", False), (123, True)])
+def test_odd_local_sha256_values_read_from_a_vault_row(tmp_path, monkeypatch, value, refused):
+    monkeypatch.setenv("CB_CORPUS_ROOT", str(tmp_path))
+    path = write_md(tmp_path / "s.md", 1)
+    row = _vault_row(path, tmp_path, local_sha256=value)
+    row["sha256"] = sha(path)
+    it = vault_source.row_to_item(row, CORPUS)
+    store = make_store()
+    seed(store, [item(path, "s")])
+    why = plan(Vault({"s": 1}), store, ["s"], {"s": it})["s"].refusal
+    assert bool(why) is refused

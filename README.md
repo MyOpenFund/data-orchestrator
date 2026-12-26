@@ -1421,7 +1421,9 @@ extra when the row has one (the hash of the file at `local_path`, which the
 documents contract asks of a producer that converts what it fetched; read
 from the row, so `DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS` does not hide
 it), else its `sha256` (the bytes the authority served: the file read, for a
-file stored as fetched); compared without case or surrounding spaces. A row
+file stored as fetched); compared without case or surrounding spaces (a
+blank `local_sha256` falls back to `sha256`; a value that is not a string is
+compared as written, so refused). A row
 with neither is not compared (no hash is stamped on its points; `reconcile`
 reports them `no-sha`). A converted file without `local_sha256` (a PDF
 rendered from a fetched HTML page) is therefore refused: its `sha256` is the
@@ -1449,8 +1451,10 @@ is `would-reembed`, `refused`, `reembedded`, `empty`, `failed`,
 `stopped-file-changed` (its file changed, or could not be read, between the
 plan and its write: it and the documents after it untouched; sync, then run
 the list again), `stopped-empty`, `written-unchecked` (written, stopped before its
-old points were checked and deleted, its file changed during the write among
-the causes), `not-recorded` (written and old points
+old points were checked and deleted; also when its file changed or became
+unreadable during the write: until the list is run again, after a sync, the
+collection may serve that changed text under the vault's hash and `reconcile`
+may not see it, so the exit code 1 and the CSV are the signal), `not-recorded` (written and old points
 deleted, the ledger write failed) or `not-reached`; run the same list again
 for any of the last four. A `--write` run writes its report
 to the vault's `runs` table as an ingestion does (command `reembed`), a
