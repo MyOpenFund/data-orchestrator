@@ -806,3 +806,169 @@ def test_cli_the_dry_run_writes_each_files_hash(cli_env, tmp_path):
     out_csv = tmp_path / "r.csv"
     assert run_cli("--doc-ids", "a", "--csv", str(out_csv)) == 0
     assert sha(paths["a"]) in out_csv.read_text(encoding="utf-8")
+
+
+# Review of the rule (2026-12-26)
+def test_a_file_changed_while_it_is_written_keeps_its_old_points_and_is_not_recorded(
+        tmp_path, monkeypatch):
+    """The window between the last hash and the engine's read: the file is replaced
+    during the write. The points may hold other text under the vault's hash, so no
+    old point is deleted and the document is not recorded."""
+    import data_orchestrator.core as core
+
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 3)
+    seed(store, [item(path, "s")])
+    old = {p.id: p.payload for p in points_of(store, "s")}
+    ledger = Ledger({"s": len(old)})
+    targets = ready(Vault(ledger.recorded), store, ["s"], {"s": item(path, "s")})
+    real = core.ingest_item
+
+    def swap_then_read(*a, **k):
+        write_md(path, 1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(core, "ingest_item", swap_then_read)
+    with pytest.raises(re_.FileChangedError) as info:
+        reembed(store, targets, ledger)
+    row = info.value.reembed_rows["s"]
+    assert row.status == "written-unchecked" and row.file_sha256 == sha(path)
+    assert "old points kept" in row.note and ledger.marks == []
+    # Same ids are overwritten by the upsert; no point of the document is deleted.
+    assert set(old) <= {p.id for p in points_of(store, "s")}
+
+
+def test_the_guard_cannot_slip_a_new_file_past_the_check(tmp_path):
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 3)
+    seed(store, [item(path, "s")])
+    ledger = Ledger({"s": len(points_of(store, "s"))})
+    targets = ready(Vault(ledger.recorded), store, ["s"], {"s": item(path, "s")})
+    with pytest.raises(re_.FileChangedError):
+        reembed(store, targets, ledger, guard=lambda: write_md(path, 1))
+    assert ledger.marks == []
+
+
+def test_a_row_without_hash_whose_file_changes_after_planning_stops(tmp_path):
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 2)
+    seed(store, [item(path, "s")])
+    before = {p.id: p.payload for p in points_of(store, "s")}
+    bare = SourceItem(doc_id="s", path=path, payload={"corpus": CORPUS, "source_code": "bis"})
+    ledger = Ledger({"s": len(before)})
+    targets = ready(Vault(ledger.recorded), store, ["s"], {"s": bare})
+    planned = targets[0].file_sha256
+    write_md(path, 1)
+    with pytest.raises(re_.FileChangedError) as info:
+        reembed(store, targets, ledger)
+    row = info.value.reembed_rows["s"]
+    assert row.status == "stopped-file-changed" and planned in row.note
+    assert {p.id: p.payload for p in points_of(store, "s")} == before
+    assert info.value.ingest_stats.docs_ingested == 0
+
+
+def test_a_file_unreadable_at_write_time_stops_the_run(tmp_path):
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 2)
+    seed(store, [item(path, "s")])
+    ledger = Ledger({"s": len(points_of(store, "s"))})
+    targets = ready(Vault(ledger.recorded), store, ["s"], {"s": item(path, "s")})
+    path.unlink()
+    with pytest.raises(re_.FileChangedError) as info:
+        reembed(store, targets, ledger)
+    row = info.value.reembed_rows["s"]
+    assert row.status == "stopped-file-changed" and "unreadable" in row.note
+    assert row.file_sha256 is None
+
+
+def test_a_file_unreadable_at_planning_is_refused(tmp_path, monkeypatch):
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 1)
+    seed(store, [item(path, "s")])
+
+    def denied(p):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(re_, "file_sha256", denied)
+    targets = plan(Vault({"s": 1}), store, ["s"], {"s": item(path, "s")})
+    assert "unreadable" in targets["s"].refusal
+
+
+def test_a_blank_local_sha256_falls_back_to_sha256(tmp_path):
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 1)
+    seed(store, [item(path, "s")])
+    ok = plan(Vault({"s": 1}), store, ["s"], {"s": item(path, "s", local_sha256="  ")})
+    assert ok["s"].refusal == ""
+
+
+def test_with_local_sha256_the_points_still_carry_the_vaults_sha256(tmp_path):
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 2)
+    seed(store, [item(path, "s")])
+    served = "a" * 64
+    ledger = Ledger({"s": len(points_of(store, "s"))})
+    targets = ready(Vault(ledger.recorded), store, ["s"],
+                    {"s": item(path, "s", sha256=served, local_sha256=sha(path))})
+    reembed(store, targets, ledger)
+    assert {p.payload["sha256"] for p in points_of(store, "s")} == {served}
+
+
+def _vault_row(path, root, **extra):
+    return {"doc_id": "s", "corpus": CORPUS, "source_code": "bis", "doc_type": "C1",
+            "sha256": "a" * 64, "local_path": str(Path(path).relative_to(root)),
+            "extra": extra or None}
+
+
+def test_local_sha256_from_a_vault_row_survives_the_drop_list(tmp_path, monkeypatch):
+    """The check reads ``local_sha256`` from the row, not from the payload the
+    drop-list may have cut."""
+    from data_orchestrator import payload as payload_mod
+
+    monkeypatch.setenv("CB_CORPUS_ROOT", str(tmp_path))
+    monkeypatch.setenv(payload_mod.DROP_EXTRA_KEYS_ENV, "local_sha256")
+    path = write_md(tmp_path / "s.md", 1)
+    it = vault_source.row_to_item(_vault_row(path, tmp_path, local_sha256=sha(path)), CORPUS)
+    assert "local_sha256" not in it.payload and it.local_sha256 == sha(path)
+    store = make_store()
+    seed(store, [item(path, "s")])
+    assert plan(Vault({"s": 1}), store, ["s"], {"s": it})["s"].refusal == ""
+    monkeypatch.delenv(payload_mod.DROP_EXTRA_KEYS_ENV)
+    stale = vault_source.row_to_item(_vault_row(path, tmp_path, local_sha256="b" * 64), CORPUS)
+    assert "local_sha256" in plan(Vault({"s": 1}), store, ["s"], {"s": stale})["s"].refusal
+
+
+def test_a_row_with_local_sha256_and_no_sha256_is_checked_and_stamps_nothing(tmp_path):
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 2)
+    seed(store, [item(path, "s")])
+    bare = SourceItem(doc_id="s", path=path, payload={"corpus": CORPUS, "source_code": "bis"},
+                      local_sha256="b" * 64)
+    assert "local_sha256" in plan(Vault({"s": 1}), store, ["s"], {"s": bare})["s"].refusal
+    good = SourceItem(doc_id="s", path=path, payload={"corpus": CORPUS, "source_code": "bis"},
+                      local_sha256=sha(path))
+    ledger = Ledger({"s": len(points_of(store, "s"))})
+    targets = ready(Vault(ledger.recorded), store, ["s"], {"s": good})
+    reembed(store, targets, ledger)
+    assert all("sha256" not in p.payload for p in points_of(store, "s"))
+
+
+def test_cli_a_file_changed_after_planning_exits_1_with_its_csv_and_report(
+        cli_env, tmp_path, monkeypatch, capsys):
+    paths = seeded(cli_env, tmp_path, ["a", "b", "c"])
+    real = re_.plan_targets
+
+    def plan_then_change(*a, **k):
+        targets = real(*a, **k)
+        write_md(paths["b"], 1)
+        return targets
+
+    monkeypatch.setattr(re_, "plan_targets", plan_then_change)
+    assert run_cli("--doc-ids", "a,b,c", "--write") == 1
+    assert "FileChangedError" in capsys.readouterr().err
+    (rep,) = [c[1] for c in cli_env.calls if isinstance(c, tuple) and c[0] == "report"]
+    assert rep["outcome"] == "failed" and "FileChangedError" in rep["fatal"]
+    assert rep["totals"]["docs_new"] == 1
+    (path,) = (tmp_path / "state").glob(f"reembed-{COLLECTION}-*.csv")
+    statuses = [line.split(",")[5] for line in path.read_text(encoding="utf-8").splitlines()[1:]]
+    assert statuses == ["reembedded", "stopped-file-changed", "not-reached"]

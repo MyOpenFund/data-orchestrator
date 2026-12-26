@@ -24,10 +24,14 @@ embedding a copy older (or newer) than the vault's version would put the
 vault's hash on other text, and hide the drift from ``reconcile``. So the file
 is hashed when the run is planned, and again right before it is written; a
 file whose hash is not the vault's is refused (planning) or stops the run
-(writing). The hash compared is the row's ``local_sha256`` extra when it has
+(writing), and once more after it is written, before any old point is
+deleted. The hash compared is the row's ``local_sha256`` extra when it has
 one (the hash of the file at ``local_path``, for a converted file), else its
 ``sha256`` (the bytes the authority served, which is the file read when it is
 stored as fetched). A row with neither is not compared: no hash is stamped.
+``local_sha256`` proves the file is the one the vault describes, not that it
+was converted from the bytes ``sha256`` names: keeping both in step is the
+producer's part.
 
 Dry run by default.
 """
@@ -103,9 +107,11 @@ class StaleCheckError(FatalRunError):
 
 
 class FileChangedError(FatalRunError):
-    """Right before a document is written, its file no longer hashes to the vault's
-    hash (it changed since the run was planned): the run stops, that document and
-    the ones after it untouched."""
+    """A document's file no longer hashes to the vault's hash (it changed, or cannot
+    be read, since the run was planned). Found right before the write: the run
+    stops, that document and the ones after it untouched. Found right after it:
+    the run stops before any old point of it is deleted, and it is not recorded
+    (``written-unchecked``)."""
 
 
 class EmptyReprintError(FatalRunError):
@@ -136,12 +142,15 @@ def file_sha256(path) -> str:
     return digest.hexdigest()
 
 
-def vault_file_hash(payload) -> tuple[str, str] | None:
-    """``(key, hash)``: the vault's hash of the file at ``local_path``, from the item's
-    payload: ``local_sha256`` when set, else ``sha256``; ``None`` when neither is.
-    Compared without case or surrounding spaces."""
-    for key in ("local_sha256", "sha256"):
-        value = (payload or {}).get(key)
+def vault_file_hash(item: SourceItem) -> tuple[str, str] | None:
+    """``(key, hash)``: the vault's hash of the file at ``item.path``: the row's
+    ``local_sha256`` when set (``SourceItem.local_sha256``, read from the row
+    before the drop-list; else the payload's), else ``sha256``; ``None`` when
+    neither is. Compared without case or surrounding spaces."""
+    payload = item.payload or {}
+    for key, value in (("local_sha256", item.local_sha256),
+                       ("local_sha256", payload.get("local_sha256")),
+                       ("sha256", payload.get("sha256"))):
         if value is not None and str(value).strip():
             return key, str(value).strip().lower()
     return None
@@ -149,16 +158,16 @@ def vault_file_hash(payload) -> tuple[str, str] | None:
 
 def hash_mismatch(item: SourceItem, found: str) -> str:
     """Why the file (hash ``found``) is not the version the vault knows, or ``""``."""
-    expected = vault_file_hash(item.payload)
+    expected = vault_file_hash(item)
     if expected is None or found == expected[1]:
         return ""
     key, value = expected
-    why = (f"file {item.path} hashes to {found}, the vault's {key} is {value}: this copy "
-           "is not the version the vault knows (sync it, then run again)")
+    why = f"file {item.path} hashes to {found}, the vault's {key} is {value}: "
     if key == "sha256":
-        why += ("; a file converted from what was fetched needs its own hash in the "
-                "local_sha256 extra")
-    return why
+        why += ("a file converted from what was fetched (its sha256 is the fetched "
+                "bytes') needs its own hash in the local_sha256 extra; otherwise ")
+    return why + ("this copy and the vault's version differ (sync the corpus or the "
+                  "vault, then run again)")
 
 
 def _query(conn, sql: str, params: dict) -> list[tuple]:
@@ -297,7 +306,8 @@ class ReembedLedger:
     Qdrant`` holds at every point."""
 
     def __init__(self, inner, store, *, collection: str, corpus: str, ingestion_date: str,
-                 rows: dict, delete=delete_stale_points):
+                 rows: dict, delete=delete_stale_points, items: dict | None = None):
+        self._items = items or {}
         self._inner = inner
         self._store = store
         self._collection = collection
@@ -327,6 +337,16 @@ class ReembedLedger:
         # Written, not checked yet: what the row says if the check or an
         # interrupt stops the run here (progress_stop overwrites it on success).
         row.status = "written-unchecked"
+        # The file the engine just read must still be the one checked before
+        # the write: else the points may hold other text under the vault's hash.
+        # Stop before any old point is deleted; a rerun writes it again.
+        item = self._items.get(doc_id)
+        found, why = _file_check(item, row.file_sha256) if item is not None else (None, "")
+        if why:
+            row.file_sha256 = found
+            row.note = f"written, old points kept, not recorded: {why}"
+            raise FileChangedError(f"document {doc_id!r}: {why}; the run stops here (its "
+                                   "old points are kept, it is not recorded)")
         row.stale_deleted = self._delete(self._store, self._collection, doc_id, self._corpus,
                                          self._date, expected=chunks)
         try:
@@ -380,19 +400,25 @@ def progress_stop(rows: dict, on_progress=None):
     return progress
 
 
+def _file_check(item: SourceItem, before: str | None) -> tuple[str | None, str]:
+    """``(hash, why)``: the file hashed now, and why it may not be (or stay) written:
+    unreadable, not the vault's version, or changed since it hashed to ``before``;
+    ``why`` is ``""`` when it may."""
+    try:
+        found = file_sha256(item.path)
+    except OSError as exc:
+        return None, f"file unreadable: {item.path}: {exc.strerror or exc}"
+    if before is not None and found != before:
+        return found, f"file {item.path} hashes to {found}, {before} when checked before"
+    return found, hash_mismatch(item, found)
+
+
 def checked_items(targets: Sequence[Target], rows: dict):
     """The targets' items, each one's file hashed again right before it is handed
-    to the ingestion: one that changed since planning raises
+    to the ingestion: one that changed since planning, or cannot be read, raises
     :class:`FileChangedError` there (its row ``stopped-file-changed``)."""
     for t in targets:
-        try:
-            found = file_sha256(t.item.path)
-        except OSError as exc:
-            found, why = None, f"file unreadable: {t.item.path}: {exc.strerror or exc}"
-        else:
-            why = hash_mismatch(t.item, found)
-            if not why and t.file_sha256 is not None and found != t.file_sha256:
-                why = f"file {t.item.path} hashes to {found}, {t.file_sha256} when planned"
+        found, why = _file_check(t.item, t.file_sha256)
         row = rows[t.doc_id]
         row.file_sha256 = found
         if why:
@@ -420,7 +446,8 @@ def run_reembed(targets: Sequence[Target], *, inner_ledger, store, collection: s
     rows = {t.doc_id: Row(t.doc_id, t.chunk_count, t.points_before,
                           file_sha256=t.file_sha256) for t in targets}
     ledger = ReembedLedger(inner_ledger, store, collection=collection, corpus=corpus,
-                           ingestion_date=ingestion_date, rows=rows, delete=delete)
+                           ingestion_date=ingestion_date, rows=rows, delete=delete,
+                           items={t.doc_id: t.item for t in targets})
     try:
         stats = run_ingest(
             checked_items(targets, rows), collection=collection, ledger=ledger, store=store,

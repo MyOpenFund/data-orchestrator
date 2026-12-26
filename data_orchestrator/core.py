@@ -232,12 +232,18 @@ class SourceItem:
         (``split_reserved_keys``).
         Counted by the run (``IngestStats.payload_keys_dropped``); never sent
         to the engine.
+    local_sha256:
+        The vault row's ``local_sha256`` extra (the hash of the file at
+        ``path``), read before any key of ``extra`` is dropped from
+        ``payload``; ``None`` when the row has none. ``reembed`` checks the
+        file against it. Never sent to the engine as such.
     """
 
     doc_id: str
     path: Path
     payload: dict = field(default_factory=dict)
     dropped_keys: tuple = ()
+    local_sha256: str | None = None
 
 
 @dataclass
