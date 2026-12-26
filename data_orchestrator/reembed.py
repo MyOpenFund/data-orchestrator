@@ -18,10 +18,22 @@ earlier ingestion's) are deleted, and the document is recorded. No ledger row
 is deleted and the document is never without points; a run stopped anywhere
 is finished by running the same list again.
 
+The file must be the version the vault knows. Every point is stamped with the
+vault row's ``sha256``, and ``reconcile`` compares that stamp with the vault:
+embedding a copy older (or newer) than the vault's version would put the
+vault's hash on other text, and hide the drift from ``reconcile``. So the file
+is hashed when the run is planned, and again right before it is written; a
+file whose hash is not the vault's is refused (planning) or stops the run
+(writing). The hash compared is the row's ``local_sha256`` extra when it has
+one (the hash of the file at ``local_path``, for a converted file), else its
+``sha256`` (the bytes the authority served, which is the file read when it is
+stored as fetched). A row with neither is not compared: no hash is stamped.
+
 Dry run by default.
 """
 from __future__ import annotations
 
+import hashlib
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -90,6 +102,12 @@ class StaleCheckError(FatalRunError):
     stored another date string, or a point is missing). Nothing is deleted."""
 
 
+class FileChangedError(FatalRunError):
+    """Right before a document is written, its file no longer hashes to the vault's
+    hash (it changed since the run was planned): the run stops, that document and
+    the ones after it untouched."""
+
+
 class EmptyReprintError(FatalRunError):
     """A document recorded with chunks gave none this time (no text): the run
     stops before anything of it is deleted; its old points and row stay."""
@@ -102,6 +120,45 @@ class Target:
     points_before: int
     item: SourceItem | None = None
     refusal: str = ""
+    file_sha256: str | None = None
+
+
+#: The block size the file is read in to hash it.
+HASH_BLOCK = 1 << 20
+
+
+def file_sha256(path) -> str:
+    """The sha256 (lowercase hex) of the file at ``path``, read in blocks."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(HASH_BLOCK), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def vault_file_hash(payload) -> tuple[str, str] | None:
+    """``(key, hash)``: the vault's hash of the file at ``local_path``, from the item's
+    payload: ``local_sha256`` when set, else ``sha256``; ``None`` when neither is.
+    Compared without case or surrounding spaces."""
+    for key in ("local_sha256", "sha256"):
+        value = (payload or {}).get(key)
+        if value is not None and str(value).strip():
+            return key, str(value).strip().lower()
+    return None
+
+
+def hash_mismatch(item: SourceItem, found: str) -> str:
+    """Why the file (hash ``found``) is not the version the vault knows, or ``""``."""
+    expected = vault_file_hash(item.payload)
+    if expected is None or found == expected[1]:
+        return ""
+    key, value = expected
+    why = (f"file {item.path} hashes to {found}, the vault's {key} is {value}: this copy "
+           "is not the version the vault knows (sync it, then run again)")
+    if key == "sha256":
+        why += ("; a file converted from what was fetched needs its own hash in the "
+                "local_sha256 extra")
+    return why
 
 
 def _query(conn, sql: str, params: dict) -> list[tuple]:
@@ -171,6 +228,13 @@ def plan_targets(conn, store, *, corpus: str, collection: str, doc_ids: Sequence
             target.refusal = f"file missing: {target.item.path}"
         elif any(c != corpus for c in on_points):
             target.refusal = "its doc_id has points of another corpus, or without corpus"
+        else:
+            try:
+                target.file_sha256 = file_sha256(target.item.path)
+            except OSError as exc:
+                target.refusal = f"file unreadable: {target.item.path}: {exc.strerror or exc}"
+            else:
+                target.refusal = hash_mismatch(target.item, target.file_sha256)
         targets.append(target)
     return targets
 
@@ -222,6 +286,7 @@ class Row:
     stale_deleted: int | None = None
     status: str = "not-reached"
     note: str = ""
+    file_sha256: str | None = None
 
 
 class ReembedLedger:
@@ -273,7 +338,7 @@ class ReembedLedger:
 
 
 CSV_COLUMNS = ("doc_id", "ledger_chunk_count", "points_before", "chunks_after",
-               "stale_deleted", "status", "note")
+               "stale_deleted", "status", "note", "file_sha256")
 
 
 def write_csv(path: Path, rows: Sequence[Row]) -> None:
@@ -315,6 +380,29 @@ def progress_stop(rows: dict, on_progress=None):
     return progress
 
 
+def checked_items(targets: Sequence[Target], rows: dict):
+    """The targets' items, each one's file hashed again right before it is handed
+    to the ingestion: one that changed since planning raises
+    :class:`FileChangedError` there (its row ``stopped-file-changed``)."""
+    for t in targets:
+        try:
+            found = file_sha256(t.item.path)
+        except OSError as exc:
+            found, why = None, f"file unreadable: {t.item.path}: {exc.strerror or exc}"
+        else:
+            why = hash_mismatch(t.item, found)
+            if not why and t.file_sha256 is not None and found != t.file_sha256:
+                why = f"file {t.item.path} hashes to {found}, {t.file_sha256} when planned"
+        row = rows[t.doc_id]
+        row.file_sha256 = found
+        if why:
+            row.status = "stopped-file-changed"
+            row.note = why
+            raise FileChangedError(f"document {t.doc_id!r}: {why}; the run stops here (it "
+                                   "and the documents after it are untouched)")
+        yield t.item
+
+
 def run_reembed(targets: Sequence[Target], *, inner_ledger, store, collection: str, corpus: str,
                 ingestion_date: str, settings=None, embedder=None, guard=None, check_store=None,
                 on_target=None, on_progress=None, delete=delete_stale_points,
@@ -329,12 +417,13 @@ def run_reembed(targets: Sequence[Target], *, inner_ledger, store, collection: s
     refused = [t.doc_id for t in targets if t.refusal or t.item is None]
     if refused:
         raise ValueError(f"refused doc_ids cannot be re-embedded: {', '.join(refused[:10])}")
-    rows = {t.doc_id: Row(t.doc_id, t.chunk_count, t.points_before) for t in targets}
+    rows = {t.doc_id: Row(t.doc_id, t.chunk_count, t.points_before,
+                          file_sha256=t.file_sha256) for t in targets}
     ledger = ReembedLedger(inner_ledger, store, collection=collection, corpus=corpus,
                            ingestion_date=ingestion_date, rows=rows, delete=delete)
     try:
         stats = run_ingest(
-            [t.item for t in targets], collection=collection, ledger=ledger, store=store,
+            checked_items(targets, rows), collection=collection, ledger=ledger, store=store,
             ocr=ocr,
             embedder=embedder, settings=settings, guard=guard, check_store=check_store,
             on_target=on_target, on_progress=progress_stop(rows, on_progress),

@@ -1410,13 +1410,29 @@ none this time (no text layer) stops the run before anything of it is
 deleted: its old points and row stay (by its ledger `chunk_count` or by the
 points it has, a row recorded 0 or NULL can still have some).
 
+**The file must be the version the vault knows.** Every point is stamped with
+the vault row's `sha256`, and `reconcile` compares that stamp with the vault
+(`changed-in-vault`): embedding a copy older than the vault's version (the
+re-print not synced to this machine yet) would put the new hash on the old
+text, and `reconcile` would then say `ok`. So each file is hashed when the run
+is planned, and again right before it is written. The hash it must have is the
+row's `local_sha256` extra when the row has one (the hash of the file at
+`local_path`, which the documents contract asks of a producer that converts
+what it fetched), else its `sha256` (the bytes the authority served: the file
+read, for a file stored as fetched); compared without case or surrounding
+spaces. A row with neither is not compared (no hash is stamped on its points;
+`reconcile` reports them `no-sha`). A converted file without
+`local_sha256` (a PDF rendered from a fetched HTML page) is therefore refused:
+its `sha256` is the page's, not the file's.
+
 **Refused before any write** (exit 2, every bad doc_id named, nothing
 written): a doc_id the ledger does not record for this collection and
 corpus, or records under another corpus of the collection; no live
 `documents` row; a row the selection would not take (a type the engine
 cannot read, a refused `local_path`); a file missing on disk; points of its
 `doc_id` that carry another corpus or none (a point id has no corpus, so
-writing it again could overwrite another corpus's point); a collection that
+writing it again could overwrite another corpus's point); a file whose hash
+is not the vault's (above; the refusal names both hashes); a collection that
 does not exist (never created); more doc_ids than the setting; the flags of
 the other commands.
 
@@ -1424,8 +1440,11 @@ The **dry run** takes no lock, writes nothing but its CSV, and makes the same
 checks: per doc_id, the ledger `chunk_count` and the points it would replace.
 The CSV (`--csv`, default `<state dir>/reembed-<collection>-<UTC time>.csv`)
 has `doc_id, ledger_chunk_count, points_before, chunks_after, stale_deleted,
-status, note`; `status` is `would-reembed`, `refused`, `reembedded`, `empty`,
-`failed`, `stopped-empty`, `written-unchecked` (written, stopped before its
+status, note, file_sha256` (the hash of the file read, last taken); `status`
+is `would-reembed`, `refused`, `reembedded`, `empty`, `failed`,
+`stopped-file-changed` (its file changed between the plan and its write: it
+and the documents after it untouched; sync, then run the list again),
+`stopped-empty`, `written-unchecked` (written, stopped before its
 old points were checked and deleted), `not-recorded` (written and old points
 deleted, the ledger write failed) or `not-reached`; run the same list again
 for any of the last four. A `--write` run writes its report

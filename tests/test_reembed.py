@@ -1,5 +1,8 @@
-"""reembed: delete named documents' points and ledger rows, then ingest them again."""
+"""reembed: write named documents again (upsert with this run's ingestion_date), then
+delete their points of an earlier ingestion."""
 from __future__ import annotations
+
+from pathlib import Path
 
 import pytest
 
@@ -120,9 +123,18 @@ def write_pdf(path, pages_text):
     return path
 
 
-def item(path, doc_id, corpus=CORPUS):
-    return SourceItem(doc_id=doc_id, path=path,
-                      payload={"corpus": corpus, "source_code": "bis", "sha256": "ff"})
+def sha(path):
+    import hashlib
+
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def item(path, doc_id, corpus=CORPUS, **payload):
+    """A vault row's item: its ``sha256`` is the file's as it is now (the vault knows
+    this version), unless ``payload`` says otherwise."""
+    base = {"corpus": corpus, "source_code": "bis",
+            "sha256": sha(path) if Path(path).is_file() else "f" * 64}
+    return SourceItem(doc_id=doc_id, path=path, payload={**base, **payload})
 
 
 def make_store():
@@ -411,6 +423,7 @@ def test_the_csv_has_one_row_per_doc_id(tmp_path):
     lines = path.read_text(encoding="utf-8").splitlines()
     assert lines[0] == ",".join(re_.CSV_COLUMNS)
     assert lines[1].startswith("a,3,3,2,1,reembedded") and lines[2].startswith("b,1,1,,,not-reached")
+    assert "file_sha256" in re_.CSV_COLUMNS
 
 
 # ---------------------------------------------------------------------------
@@ -487,6 +500,7 @@ def test_cli_dry_run_lists_what_it_would_do_and_writes_nothing(cli_env, tmp_path
 def test_cli_write_reembeds_takes_the_ingestion_lock_and_reports(cli_env, tmp_path, capsys):
     paths = seeded(cli_env, tmp_path, ["a", "b"], paragraphs=6)
     write_md(paths["a"], 2)
+    cli_env.items["a"] = item(paths["a"], "a")  # the vault knows the re-print
     assert run_cli("--doc-ids", "a,b", "--write") == 0
     assert ("lock", COLLECTION, "reembed") in cli_env.calls
     assert cli_env.calls.index("contract") < cli_env.calls.index("guard")
@@ -686,3 +700,109 @@ def test_an_empty_reprint_of_a_null_row_without_points_is_recorded_empty(tmp_pat
     targets = ready(Vault(ledger.recorded), store, ["e"], {"e": item(path, "e")})
     _stats, rows = reembed(store, targets, ledger)
     assert rows["e"].status == "empty" and ledger.marks == [("e", 0)]
+
+
+# ---------------------------------------------------------------------------
+# Rule 8 of the 2026-12-23 review: the file must be the version the vault knows
+# ---------------------------------------------------------------------------
+def test_planning_refuses_a_file_whose_hash_is_not_the_vaults(tmp_path):
+    """The vault knows the re-print (its sha256), the copy on this machine is still the
+    old one: embedding it would stamp the new sha256 on the old text, and reconcile
+    would then say ok."""
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 3)
+    seed(store, [item(path, "s")])
+    old_sha = sha(path)
+    reprint = write_md(tmp_path / "reprint.md", 2)  # what the vault hashed, not synced here
+    new_sha = sha(reprint)
+    targets = plan(Vault({"s": 3}), store, ["s"], {"s": item(path, "s", sha256=new_sha)})
+    why = targets["s"].refusal
+    assert "sha256" in why and old_sha in why and new_sha in why
+    assert targets["s"].file_sha256 == old_sha
+
+
+def test_the_vaults_hash_is_compared_without_case_or_spaces(tmp_path):
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 1)
+    seed(store, [item(path, "s")])
+    targets = plan(Vault({"s": 1}), store, ["s"],
+                   {"s": item(path, "s", sha256=f" {sha(path).upper()} ")})
+    assert targets["s"].refusal == ""
+
+
+def test_local_sha256_names_the_file_when_the_row_has_it(tmp_path):
+    """A converted file (a PDF rendered from the fetched HTML) keeps the hash of what the
+    authority served in ``sha256``; ``local_sha256`` is the hash of the file read."""
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 1)
+    seed(store, [item(path, "s")])
+    served = "a" * 64
+    ok = plan(Vault({"s": 1}), store, ["s"],
+              {"s": item(path, "s", sha256=served, local_sha256=sha(path))})
+    assert ok["s"].refusal == ""
+    stale = plan(Vault({"s": 1}), store, ["s"],
+                 {"s": item(path, "s", sha256=sha(path), local_sha256="b" * 64)})
+    assert "local_sha256" in stale["s"].refusal and "b" * 64 in stale["s"].refusal
+
+
+def test_a_converted_file_without_local_sha256_is_refused(tmp_path):
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 1)
+    seed(store, [item(path, "s")])
+    targets = plan(Vault({"s": 1}), store, ["s"], {"s": item(path, "s", sha256="a" * 64)})
+    assert "local_sha256" in targets["s"].refusal  # the refusal says what would let it through
+
+
+def test_a_row_without_any_hash_is_not_compared_and_its_file_hash_is_kept(tmp_path):
+    """No hash in the vault: nothing false can be stamped (the points carry none, and
+    reconcile reports no-sha256 for them); the file's hash still reaches the CSV."""
+    store = make_store()
+    path = write_md(tmp_path / "s.md", 1)
+    seed(store, [item(path, "s")])
+    bare = SourceItem(doc_id="s", path=path, payload={"corpus": CORPUS, "source_code": "bis"})
+    targets = plan(Vault({"s": 1}), store, ["s"], {"s": bare})
+    assert targets["s"].refusal == "" and targets["s"].file_sha256 == sha(path)
+
+
+def test_a_file_changed_after_planning_stops_the_run_before_it_is_written(tmp_path):
+    store = make_store()
+    paths = {d: write_md(tmp_path / f"{d}.md", 2) for d in "abc"}
+    seed(store, [item(p, d) for d, p in paths.items()])
+    before = {d: {p.id: p.payload for p in points_of(store, d)} for d in "bc"}
+    ledger = Ledger({d: 2 for d in "abc"})
+    targets = ready(Vault(ledger.recorded), store, list("abc"),
+                    {d: item(p, d) for d, p in paths.items()})
+    write_md(paths["b"], 1)  # replaced on disk between the plan and its write
+    with pytest.raises(re_.FileChangedError, match="'b'") as info:
+        reembed(store, targets, ledger)
+    rows = info.value.reembed_rows
+    assert [rows[d].status for d in "abc"] == ["reembedded", "stopped-file-changed", "not-reached"]
+    assert sha(paths["b"]) in rows["b"].note
+    assert {d: {p.id: p.payload for p in points_of(store, d)} for d in "bc"} == before
+    assert [d for d, _ in ledger.marks] == ["a"]
+
+
+def test_cli_a_copy_older_than_the_vault_is_refused_and_reconcile_keeps_seeing_it(
+        cli_env, tmp_path, capsys):
+    """The review's scenario end to end: before the fix, reembed --write exited 0 and
+    stamped the vault's new sha256 on the old text."""
+    paths = seeded(cli_env, tmp_path, ["a", "b"])
+    file_sha = sha(paths["a"])
+    cli_env.items["a"] = item(paths["a"], "a", sha256="c" * 64)  # the vault's re-print
+    before = {p.id: p.payload for p in points_of(cli_env.store)}
+    out_csv = tmp_path / "r.csv"
+    assert run_cli("--doc-ids", "a,b", "--write", "--csv", str(out_csv)) == 2
+    err = capsys.readouterr().err
+    assert "a: " in err and "c" * 64 in err and file_sha in err
+    assert {p.id: p.payload for p in points_of(cli_env.store)} == before
+    assert cli_env.ledger.marks == []
+    assert {p.payload["sha256"] for p in points_of(cli_env.store, "a")} == {file_sha}
+    text = out_csv.read_text(encoding="utf-8")
+    assert "refused" in text and file_sha in text
+
+
+def test_cli_the_dry_run_writes_each_files_hash(cli_env, tmp_path):
+    paths = seeded(cli_env, tmp_path, ["a"])
+    out_csv = tmp_path / "r.csv"
+    assert run_cli("--doc-ids", "a", "--csv", str(out_csv)) == 0
+    assert sha(paths["a"]) in out_csv.read_text(encoding="utf-8")
