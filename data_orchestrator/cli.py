@@ -1347,7 +1347,8 @@ def _reembed(args, sync_flags: list[str]) -> int:
         if refused:
             rb.write_csv(csv_path, [rb.Row(t.doc_id, t.chunk_count, t.points_before,
                                            status="refused" if t.refusal else "not-reached",
-                                           note=t.refusal) for t in targets])
+                                           note=t.refusal, file_sha256=t.file_sha256)
+                                    for t in targets])
             for t in refused[:50]:
                 print(f"error: {t.doc_id}: {t.refusal}", file=sys.stderr)
             print(f"error: {len(refused)} of {len(targets)} doc_id(s) refused; nothing was "
@@ -1355,7 +1356,8 @@ def _reembed(args, sync_flags: list[str]) -> int:
             return 2
         if not args.write:
             rb.write_csv(csv_path, [rb.Row(t.doc_id, t.chunk_count, t.points_before,
-                                           status="would-reembed") for t in targets])
+                                           status="would-reembed", file_sha256=t.file_sha256)
+                                    for t in targets])
             points = sum(t.points_before for t in targets)
             print(f"Done (dry run): would re-embed {len(targets)} document(s), replacing "
                   f"{points} point(s); --write does it. CSV: {csv_path}")

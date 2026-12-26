@@ -188,8 +188,12 @@ def row_to_item(row: dict, corpus: str) -> SourceItem | None:
         # NULL/blank local_path, so this guard should never fire.
         return None
     payload, dropped = row_to_payload(row)
+    # From the row itself: the drop-list (DATA_ORCHESTRATOR_PAYLOAD_DROP_EXTRA_KEYS)
+    # may leave it out of the payload, and reembed checks the file against it.
+    local_sha256 = (row.get("extra") or {}).get("local_sha256")
     return SourceItem(doc_id=row["doc_id"], path=resolve_local_path(corpus, local_path),
-                      payload=payload, dropped_keys=dropped)
+                      payload=payload, dropped_keys=dropped,
+                      local_sha256=None if local_sha256 is None else str(local_sha256))
 
 
 def iter_items(conn, corpus: str, collection: str, *, refused: list | None = None,
