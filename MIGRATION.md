@@ -677,3 +677,20 @@ What it brings to this repository:
 Nothing is embedded again and no collection changes. Install: the version number did not change, so use
 `pip install --force-reinstall --no-deps "$(grep -o '"myopenfund-rag-engine[^"]*"' pyproject.toml | tr -d '"')"`,
 then `python tools/check_engine_pin.py`.
+
+## rag-engine `0575f74`: a dropped Qdrant connection no longer fails a document (2026-12)
+
+The engine pin moves from `b1faa09` to rag-engine main at PR #31 (version 0.4.0 and the fix after it).
+Chunking, payload keys, point ids, dates and vectors are the ones of before: between the two commits only the
+store's connection handling and its settings changed.
+
+- **A write is sent once more when Qdrant closed the connection without answering** ("Server
+  disconnected without sending a response", about 1 document in 600 of a long load): each upsert batch,
+  and the count and delete or update that go with it. No other error is retried.
+  `RAG_ENGINE_QDRANT_WRITE_RETRIES` (default 1, `0` turns it off).
+- **An idle connection is dropped after 4 s**, before Qdrant closes it at about 5 s
+  (`RAG_ENGINE_QDRANT_KEEPALIVE_EXPIRY`); not for `localhost` and `127.0.0.1`, where none is kept idle.
+
+Nothing to do but install:
+`pip install --force-reinstall --no-deps "$(grep -o '"myopenfund-rag-engine[^"]*"' pyproject.toml | tr -d '"')"`,
+then `python tools/check_engine_pin.py`.

@@ -18,7 +18,10 @@ keywords = ["rag", "ingestion", "qdrant", "embeddings", "central-bank"]
 # decides point ids, payloads and where documents are cut, so a new commit is
 # taken on purpose, with tests/test_engine_parity.py and tests/test_routing.py
 # (supported extensions) as the guards. The commit pinned today is rag-engine
-# main at PR #27 (b1faa09), which brings: PR #26 and #27 (the v3 NFKC chunking
+# main at PR #31 (0575f74), which brings: PR #31 (a write whose connection Qdrant
+# dropped is sent once more, and an idle connection expires after 4 s) and the
+# 0.4.0 release, on top of PR #27 (b1faa09, pinned before; nothing stored
+# changes between the two), which brought: PR #26 and #27 (the v3 NFKC chunking
 # profile and the "v3+..." labels; not used here, v1 and v2 unchanged), PR #25
 # (a base64 image nested in another one no longer costs a page), PR #24
 # (fractions and superscripts kept in the stored text and context; ids, cut
@@ -49,7 +52,7 @@ keywords = ["rag", "ingestion", "qdrant", "embeddings", "central-bank"]
 dependencies = [
     "psycopg2-binary>=2.9",
     "vault-contract @ git+https://github.com/MyOpenFund/vault@71ccba88a643ccfbe2b2fcdd26ded9d53fd2bee7#subdirectory=contract",
-    "myopenfund-rag-engine[ingest,onnx,torch] @ git+https://github.com/MyOpenFund/rag-engine@b1faa09cb1347c9ed3b3c0294ed6f56e58ed481b",
+    "myopenfund-rag-engine[ingest,onnx,torch] @ git+https://github.com/MyOpenFund/rag-engine@0575f74bb341a52234db629607dffe316e960db8",
 ]
 
 [project.optional-dependencies]
