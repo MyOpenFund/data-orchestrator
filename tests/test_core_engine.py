@@ -682,6 +682,8 @@ def test_the_default_store_is_the_engine_s_built_from_the_environment(monkeypatc
     store = core.build_store(engine_settings())
     assert isinstance(store, QdrantStore) and (store.host, store.port) == ("qdrant.lan", 6433)
     # https is always explicit: left undecided, the client turns TLS on with a key.
+    # An idle connection is dropped before Qdrant closes it (at about 5 s).
+    assert built[0].pop("limits").keepalive_expiry == 4.0
     assert built == [{"host": "qdrant.lan", "port": 6433, "api_key": "k3y", "https": False,
                       "timeout": 5.0}]
 
@@ -703,6 +705,8 @@ def test_the_default_store_is_built_from_the_settings_it_is_given_not_the_enviro
                                       qdrant_api_key="run-key", qdrant_https=True,
                                       qdrant_timeout=7.0))
     assert (store.host, store.port) == ("run.lan", 6433)
+    # An idle connection is dropped before Qdrant closes it (at about 5 s).
+    assert built[0].pop("limits").keepalive_expiry == 4.0
     assert built == [{"host": "run.lan", "port": 6433, "api_key": "run-key", "https": True,
                       "timeout": 7.0}]
 
